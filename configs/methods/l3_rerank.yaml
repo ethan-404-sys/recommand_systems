@@ -1,0 +1,20 @@
+# Level 3: Set-Aware Re-rankers (Table 3 & Appendix B)
+level: L3
+methods:
+  - name: Coverage-Greedy
+    uses: {H: "via_BCT", O: "via_BCT", categories: true}
+    role: "Greedy maximization of F(S) under conditional independence (Proposition 2)"
+    calibration:
+      raw_formula: "1 - (1 - q_i)^m_hat"
+      calibrator: "isotonic_regression"            # Fit on held-out validation calibration users
+      report_uncalibrated_robustness: true
+  - name: Pairwise-Greedy
+    uses: {H: "via_BCT", O: "via_BCT", categories: true}
+    role: "Heuristic relational baseline multiplying p_i by clipped training-period lift^gamma"
+    hyperparams:
+      lift_clip: [0.5, 4.0]
+      gamma_grid: [0.1, 0.25, 0.5, 0.75, 1.0]
+  - name: Type-then-Item
+    citation: "Hao et al. 2020 (P-Companion)"
+    uses: {H: true, O: true, categories: true}
+    role: "Predicts needed aisles/categories first, then fills items with BCT scores"

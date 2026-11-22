@@ -1,0 +1,12 @@
+You are a grocery basket completion assistant.
+
+Customer's frequent past items (H):
+{history_titles}
+
+Items currently in the basket (O):
+{observed_titles}
+
+Candidate pool (N={pool_size}, select exactly K={k} distinct candidate indices to best complete the remaining order):
+{candidate_list}
+
+Return ONLY a JSON object of the form {{"slate": [idx_1, ..., idx_{k}]}} containing {k} distinct candidate indices from the candidate pool above, ordered from highest to lowest priority.

@@ -1,0 +1,18 @@
+name: complete_journey
+display_name: "The Complete Journey (84.51)"
+unit: household_basket
+role: replication_and_economic_value
+raw_dir: data/raw/complete_journey
+processed_dir: data/processed/complete_journey
+category_columns:
+  primary: commodity_desc          # 308 product categories (aisle equivalent)
+  coarse: department               # 44 departments
+has_reorder_flag: false
+has_add_to_cart_order: false
+has_prices: true                   # sales_value for RevCov@K (Section 8)
+has_promotions: true               # store-week display/mailer promotions (Fig. 12b)
+cleaning:
+  use_full_transaction_table: true # Avoid R-package sampled version that splits baskets
+  min_focal_items: 4
+contamination_check:
+  anonymize_product_names: true    # Table 11 product-name replacement check

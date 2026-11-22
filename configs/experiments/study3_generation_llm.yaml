@@ -1,0 +1,24 @@
+# Study 3: Value of Generation & LLM Knowledge (Section 7, H3 & H4)
+study: study3_generation_and_llm
+datasets: [instacart, complete_journey]
+pool_size: 200
+k: 10
+panel_b_diagnostics:
+  num_orders: 5000
+  num_samples: 256
+  stability_counts: [16, 64, 256]
+  exact_opt_subpool: 40
+llm_heterogeneity:
+  history_length_quintiles: 5
+  target_groups: [repeat, new_frequent, new_rare]
+outputs:
+  tables:
+    - table9_argen_ablations_and_shared_predictor
+    - table10_llm_ablations_and_cost
+  figures:
+    - fig8_accuracy_coverage_and_resource_frontiers
+    - fig9_gains_by_within_target_dependence
+    - fig10_coverage_vs_inference_cost
+    - fig11_where_llm_knowledge_helps
+  appendix:
+    - app_b_calibration_brier_and_reliability

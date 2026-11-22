@@ -1,0 +1,4 @@
+Instacart order ID: {order_id}.
+Without seeing the basket or purchase history, predict {k} product names purchased in this order from the candidate list:
+{candidate_list}
+Return ONLY a JSON object {{"slate": [idx_1, ..., idx_{k}]}}.

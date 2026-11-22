@@ -1,0 +1,78 @@
+# Frozen Evaluation & Statistical Inference Protocol (Sections 4.2, 4.4, 4.5, 7.4)
+
+protocol_version: "1.0"
+
+splits:
+  min_focal_order_items: 4
+  test_order_position: "final_labeled"       # Final labeled order B for each eligible user
+  validation_order_position: "second_to_last" # Second-to-last labeled order for validation
+  validation_subsplits:
+    # Disjoint user subsets of validation orders (zero leakage across roles)
+    tuning_frac: 0.40
+    calibration_frac: 0.30
+    model_selection_frac: 0.30
+    split_seed: 202601
+
+masking:
+  regimes:
+    leave_one:
+      mode: fixed_count
+      m: 1
+      seed: 42
+    leave_multi_m3:
+      mode: fixed_count
+      m: 3
+      seed: 42
+    half_basket:
+      mode: fixed_ratio
+      ratio: 0.50                            # m = max(1, floor(|B| * ratio)); default 50%
+      seed: 42
+      extra_seeds: [101, 202, 303]           # 3 additional random masks (Table 11), clustered by user
+      sequential_masking: true               # Hides last m items added to cart (Instacart robustness)
+
+candidate_pool:
+  main_pool_size: 200                        # N = 200
+  robustness_pool_size: 500                  # N = 500 (Table 11)
+  retriever_components:
+    - personal_frequency
+    - item_copurchase
+    - bct_score
+  no_bct_ablation: true                      # Sensitivity removing BCT at N = 200
+
+slate_budget:
+  main_k: 10
+  budget_sweep_k: [1, 5, 10, 20]             # Figure 7
+
+training_seeds: [13, 29, 47]                 # 3 seeds; reported separately from user sampling uncertainty
+
+inference:
+  bootstrap_resamples: 2000                  # Paired user-clustered bootstrap
+  bootstrap_seed: 202602
+  ci_level: 0.95
+  multiple_testing_correction: "holm"        # Applied within each pre-specified family
+  equivalence_margin_catcov_pp: 1.0          # +-1 percentage point SESOI for TOST (Study 3)
+
+pre_specified_contrasts:
+  study1_rank_comparison:
+    metrics: ["Recall@10", "CatCov@10"]
+    include_pop_sensitivity: [true, false]   # 18 methods and 17 methods (excluding Pop)
+  study2_structure_pairs:
+    - ["BCT", "Coverage-Greedy"]
+    - ["BCT", "AR-Gen"]
+    - ["Coverage-Greedy", "AR-Gen"]
+  study3_shared_predictor:
+    panel_b_orders: 5000
+    panel_b_samples_per_order: 256
+    panel_b_stability_samples: [16, 64, 256]
+    exact_opt_subpool_size: 40
+    contrasts:
+      - ["AR-Static", "BCT"]
+      - ["AR-Gen", "AR-Static"]
+      - ["AR-Marginal-Coverage", "AR-Marginal-TopK"]
+      - ["AR-Joint-Coverage", "AR-Marginal-Coverage"]
+      - ["AR-Gen", "AR-Joint-Coverage"]
+
+dependence_measures:
+  source: "training_only"
+  triple_lift_smoothing_alpha: 1.0
+  min_triple_support: "fixed_on_validation"  # Orders below threshold labeled insufficient_support

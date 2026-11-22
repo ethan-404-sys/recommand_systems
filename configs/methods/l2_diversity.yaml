@@ -1,0 +1,16 @@
+# Level 2: Generic Diversification (Table 3)
+level: L2
+methods:
+  - name: MMR
+    citation: "Carbonell & Goldstein 1998"
+    uses: {H: "via_BCT", O: "via_BCT", categories: false}
+    role: "Generic diversity re-ranking of BCT scores using item embedding similarity"
+    hyperparams:
+      lambda_grid: [0.1, 0.3, 0.5, 0.7, 0.85, 0.95]  # Tuned on validation tuning split
+  - name: DPP
+    full_name: "DPP greedy MAP"
+    citation: "Chen et al. 2018"
+    uses: {H: "via_BCT", O: "via_BCT", categories: false}
+    role: "Probabilistic diversity via BCT quality and embedding similarity kernel"
+    hyperparams:
+      theta_grid: [0.3, 0.5, 0.7, 0.85, 0.95]

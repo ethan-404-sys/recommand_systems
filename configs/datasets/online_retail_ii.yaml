@@ -1,0 +1,15 @@
+name: online_retail_ii
+display_name: "UCI Online Retail II"
+unit: invoice
+role: cross_domain_robustness
+raw_dir: data/raw/online_retail_ii
+processed_dir: data/processed/online_retail_ii
+category_columns:
+  primary: null                    # No native taxonomy; pseudo-categories via k-means on item embeddings
+  pseudo_category_method: kmeans_embeddings
+metrics_scope: item_level_only     # Report Recall@10 (Table 11)
+cleaning:
+  drop_cancellations_prefix: "C"
+  drop_non_product_lines: true
+  require_customer_id: true
+  min_focal_items: 4

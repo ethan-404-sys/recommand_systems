@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# OS & Editors
+.DS_Store
+.vscode/
+.idea/
+
+# Heavy Data & Model Artifacts (keep small summary/ceiling JSONs and .gitkeep tracked)
+data/raw/**
+!data/raw/
+!data/raw/**/
+!data/raw/**/.gitkeep
+
+data/processed/**
+!data/processed/
+!data/processed/**/
+!data/processed/**/.gitkeep
+!data/processed/*/summary.json
+
+data/pools/**
+!data/pools/
+!data/pools/**/
+!data/pools/**/.gitkeep
+!data/pools/*/ceilings_*.json
+
+data/semantic_ids/**
+!data/semantic_ids/
+!data/semantic_ids/.gitkeep
+
+outputs/checkpoints/**
+!outputs/checkpoints/
+!outputs/checkpoints/.gitkeep
+
+outputs/slates/**
+!outputs/slates/
+!outputs/slates/.gitkeep
+
+outputs/metrics/*.parquet
+
+outputs/logs/**
+!outputs/logs/
+!outputs/logs/.gitkeep
+
+# Secrets & API Keys
+.env
+*.key
+access_token
+kaggle.json

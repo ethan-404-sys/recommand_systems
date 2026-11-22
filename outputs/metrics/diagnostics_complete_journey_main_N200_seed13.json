@@ -1,0 +1,92 @@
+{
+  "BCT": {
+    "n_slates": 8540,
+    "max_recall_hr_identity_err": 1.1102230246251565e-16,
+    "pool_violations": 0,
+    "obs_leak_violations": 0,
+    "dup_violations": 0,
+    "prefix_mono_violations": 0,
+    "passed": true
+  },
+  "Coverage-Greedy": {
+    "n_slates": 8540,
+    "max_recall_hr_identity_err": 1.1102230246251565e-16,
+    "pool_violations": 0,
+    "obs_leak_violations": 0,
+    "dup_violations": 0,
+    "prefix_mono_violations": 0,
+    "passed": true
+  },
+  "DPP": {
+    "n_slates": 8540,
+    "max_recall_hr_identity_err": 1.1102230246251565e-16,
+    "pool_violations": 0,
+    "obs_leak_violations": 0,
+    "dup_violations": 0,
+    "prefix_mono_violations": 0,
+    "passed": true
+  },
+  "GP-TopFreq": {
+    "n_slates": 8540,
+    "max_recall_hr_identity_err": 1.1102230246251565e-16,
+    "pool_violations": 0,
+    "obs_leak_violations": 0,
+    "dup_violations": 0,
+    "prefix_mono_violations": 0,
+    "passed": true
+  },
+  "MMR": {
+    "n_slates": 8540,
+    "max_recall_hr_identity_err": 1.1102230246251565e-16,
+    "pool_violations": 0,
+    "obs_leak_violations": 0,
+    "dup_violations": 0,
+    "prefix_mono_violations": 0,
+    "passed": true
+  },
+  "Pairwise-Greedy": {
+    "n_slates": 8540,
+    "max_recall_hr_identity_err": 1.1102230246251565e-16,
+    "pool_violations": 0,
+    "obs_leak_violations": 0,
+    "dup_violations": 0,
+    "prefix_mono_violations": 0,
+    "passed": true
+  },
+  "Pop": {
+    "n_slates": 8540,
+    "max_recall_hr_identity_err": 5.551115123125783e-17,
+    "pool_violations": 0,
+    "obs_leak_violations": 0,
+    "dup_violations": 0,
+    "prefix_mono_violations": 0,
+    "passed": true
+  },
+  "SASRec": {
+    "n_slates": 8540,
+    "max_recall_hr_identity_err": 1.1102230246251565e-16,
+    "pool_violations": 0,
+    "obs_leak_violations": 0,
+    "dup_violations": 0,
+    "prefix_mono_violations": 0,
+    "passed": true
+  },
+  "TIFU-KNN": {
+    "n_slates": 8540,
+    "max_recall_hr_identity_err": 1.1102230246251565e-16,
+    "pool_violations": 0,
+    "obs_leak_violations": 0,
+    "dup_violations": 0,
+    "prefix_mono_violations": 0,
+    "passed": true
+  },
+  "Type-then-Item": {
+    "n_slates": 8540,
+    "max_recall_hr_identity_err": 1.1102230246251565e-16,
+    "pool_violations": 0,
+    "obs_leak_violations": 0,
+    "dup_violations": 0,
+    "prefix_mono_violations": 0,
+    "passed": true
+  }
+}

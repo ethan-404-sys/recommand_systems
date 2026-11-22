@@ -1,0 +1,4 @@
+<|history|> {history_semantic_ids_and_titles}
+<|observed|> {observed_semantic_ids_and_titles}
+<|task|> Generate {k} distinct semantic item IDs from the allowed candidate pool to complete the remaining basket.
+<|output|>

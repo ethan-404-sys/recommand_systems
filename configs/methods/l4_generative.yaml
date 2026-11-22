@@ -1,0 +1,37 @@
+# Level 4: Conditional Joint Generators (Table 3 & Appendix B)
+level: L4
+methods:
+  - name: AR-Gen
+    uses: {H: true, O: true, categories: false}
+    role: "Focal autoregressive set generator; shares backbone with BCT, trained with EOS and no-repeat"
+    hyperparams:
+      d_model: 256
+      n_heads: 4
+      n_layers: 4
+      dropout: 0.1
+      end_of_set_token: true
+      mask_eos_during_slate_decoding: true
+      beam_widths: [1, 2, 4]                       # Figure 8b resource frontier
+    ablations:
+      - AR-Static                                  # Same checkpoint, 1 pass top-K
+      - AR-Cat                                     # Generated items -> category tokens (re-trained)
+      - AR-noO                                     # Remove O (re-trained & masked-at-inference)
+      - AR-noH                                     # Remove H (re-trained)
+      - AR-fixed                                   # Fixed generation order in training
+      - AR-Gen-CovWeighted                         # Coverage-weighted decoding (inference-only)
+    shared_predictor_diagnostics:
+      - AR-Marginal-TopK
+      - AR-Marginal-Coverage
+      - AR-Joint-Coverage                          # Greedy + pairwise swaps over 256 samples
+  - name: TIGER-Set
+    citation: "Rajput et al. 2023"
+    uses: {H: true, O: true, categories: false}
+    role: "Semantic-ID generative retrieval emitting K distinct items in A"
+  - name: DMSG-H
+    citation: "Spotify Research 2025"
+    uses: {H: true, O: true, categories: false}
+    role: "Joint non-autoregressive diffusion slate generator conditioned on H and O encodings"
+  - name: DDBC-H
+    citation: "Tu et al. 2026"
+    uses: {H: true, O: true, categories: false}
+    role: "Masked discrete diffusion completing basket from O with history prefix"

@@ -1,0 +1,17 @@
+# Study 1: Metric Misalignment (Section 5, H1)
+study: study1_misalignment
+dataset: instacart
+pool_size: 200
+k: 10
+outputs:
+  tables:
+    - table5_main_results_panel_a_and_b
+    - table6_target_composition_repeat_vs_new
+    - table7_model_selection_validation_to_test
+  figures:
+    - fig4_recall_vs_catcov_ranks
+    - fig5_covered_categories_at_equal_hits
+  appendix:
+    - app_table_b1_paired_diffs_vs_bct
+    - app_c2_context_diagnostic
+    - app_c3_paired_difference_distributions

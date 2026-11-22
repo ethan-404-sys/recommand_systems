@@ -1,0 +1,20 @@
+# Level 0: Popularity & Frequency Baselines (Table 3)
+level: L0
+methods:
+  - name: Pop
+    uses: {H: false, O: false, categories: false}
+    role: "Floor; ranks pool A by training-period popularity"
+  - name: GP-TopFreq
+    citation: "Li et al. 2023"
+    uses: {H: true, O: false, categories: false}
+    role: "Strong repeat baseline; personal frequency with popularity fill, O excluded"
+  - name: TIFU-KNN
+    citation: "Hu et al. 2020"
+    uses: {H: true, O: true, categories: false}
+    role: "Strongest frequency-based next-basket method; O appended to current-basket vector"
+    hyperparams:
+      group_size: 7
+      within_decay: 0.9
+      group_decay: 0.7
+      alpha: 0.7
+      k_neighbors: 300

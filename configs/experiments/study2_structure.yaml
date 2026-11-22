@@ -1,0 +1,15 @@
+# Study 2: Basket Structure & Slot Budget (Section 6, H2)
+study: study2_structure
+dataset: instacart
+pool_size: 200
+main_k: 10
+slot_budget_sweep: [1, 5, 10, 20]
+fixed_target_size_heatmap: 5
+outputs:
+  tables:
+    - table8_determinants_reversal_and_gains
+  figures:
+    - fig6_metric_reversal_and_gains_by_structure
+    - fig7_slot_budget
+  appendix:
+    - app_fig6_covered_categories_count_version

@@ -1,0 +1,34 @@
+# Level 5: LLM Generators & Re-rankers (Table 3, Section 7.5 & Appendix B)
+level: L5
+methods:
+  - name: LLM-Rerank
+    citation: "Xu & Zhang 2025; Sun et al. 2024"
+    uses: {H: "titles", O: "titles", categories: false}
+    role: "Zero-shot frontier API LLM choosing K of N=200 candidates; invalid/dup replaced by BCT"
+    prompt_file: "prompts/llm_rerank.txt"
+  - name: LLM-Cat->Item
+    citation: "Zhong et al. 2026 (GrocLM)"
+    uses: {H: true, O: true, categories: true}
+    role: "Fine-tuned 8B LLM generates aisles (trie-constrained); BCT fills highest-scoring item per aisle"
+    prompt_file: "prompts/llm_cat_item.txt"
+  - name: LLM-SID-Gen
+    citation: "Liu et al. 2026 (OneRec-Think)"
+    uses: {H: true, O: true, categories: false}
+    role: "Focal 8B open-weight LLM with LoRA over 4-token RQ semantic IDs, pool trie-constrained"
+    backbone: "8B-open-weight-placeholder"
+    semantic_id_tokens: 4
+    stages:
+      - item_text_alignment
+      - basket_completion_sft
+    ablations:
+      - no_item_text                               # Semantic IDs only
+      - no_alignment_stage
+      - no_generated_context                       # One pass top-K
+      - no_constrained_decoding                    # Track invalid/duplicate rate
+      - memorization_probe                         # Order ID only, no basket
+  - name: LLM-SID-Gen+CovRL
+    citation: "Surana et al. 2026 (F-GRPO)"
+    uses: {H: true, O: true, categories: true}
+    role: "GRPO fine-tuning of LLM-SID-Gen with order-invariant covered-category count reward"
+    rl_algorithm: "GRPO"
+    reward: "covered_categories_count"

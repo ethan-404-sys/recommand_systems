@@ -1,0 +1,18 @@
+# Dataset Configurations Summary (Table 2)
+# Individual dataset YAMLs live alongside this directory.
+name: instacart
+display_name: "Instacart Online Grocery 2017"
+unit: order
+role: main_study
+raw_dir: data/raw/instacart
+processed_dir: data/processed/instacart
+category_columns:
+  primary: aisle_id          # 134 aisles
+  coarse: department_id      # 21 departments (Table 11 robustness)
+has_reorder_flag: true
+has_add_to_cart_order: true
+has_prices: false
+has_promotions: false
+cleaning:
+  use_train_split_as_focal: true   # Official test orders carry no product labels
+  min_focal_items: 4

@@ -1,0 +1,4 @@
+<|history|> {history_aisles_and_items}
+<|observed|> {observed_aisles_and_items}
+<|task|> Predict the ordered list of {k} product aisles needed to complete this basket.
+<|output|>

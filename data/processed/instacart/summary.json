@@ -1,0 +1,56 @@
+{
+  "dataset": "instacart",
+  "n_eligible_users": 108963,
+  "n_items": 49688,
+  "n_categories": 134,
+  "n_coarse_categories": 21,
+  "n_train_orders": 1635884,
+  "n_val_orders": 108963,
+  "n_test_orders": 108963,
+  "val_role_counts": {
+    "tuning": 43585,
+    "calibration": 32689,
+    "selection": 32689
+  },
+  "test_regimes": {
+    "leave_one": {
+      "n_orders": 108963,
+      "median_observed_items": 9.0,
+      "mean_observed_items": 11.287996842965043,
+      "median_target_items": 1.0,
+      "mean_target_items": 1.0,
+      "median_target_categories": 1.0,
+      "mean_target_categories": 1.0,
+      "share_ge3_target_categories": 0.0,
+      "share_mixed_repeat_and_new": 0.0,
+      "mean_repeat_target_share": 0.5921184255205896,
+      "share_target_le_10": 1.0
+    },
+    "leave_multi_m3": {
+      "n_orders": 108963,
+      "median_observed_items": 7.0,
+      "mean_observed_items": 9.287996842965043,
+      "median_target_items": 3.0,
+      "mean_target_items": 3.0,
+      "median_target_categories": 3.0,
+      "mean_target_categories": 2.7694263190257242,
+      "share_ge3_target_categories": 0.7882216899314446,
+      "share_mixed_repeat_and_new": 0.5476262584547048,
+      "mean_repeat_target_share": 0.5904328380581251,
+      "share_target_le_10": 1.0
+    },
+    "half_basket_main": {
+      "n_orders": 108963,
+      "median_observed_items": 5.0,
+      "mean_observed_items": 6.385470297256867,
+      "median_target_items": 5.0,
+      "mean_target_items": 5.902526545708176,
+      "median_target_categories": 4.0,
+      "mean_target_categories": 4.876269926488808,
+      "share_ge3_target_categories": 0.7916632251314667,
+      "share_mixed_repeat_and_new": 0.6810385176619587,
+      "mean_repeat_target_share": 0.5902097976169707,
+      "share_target_le_10": 0.884529610968861
+    }
+  }
+}

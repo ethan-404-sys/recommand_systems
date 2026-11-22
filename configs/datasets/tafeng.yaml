@@ -1,0 +1,11 @@
+name: tafeng
+display_name: "Ta-Feng Grocery (Optional)"
+unit: transaction
+role: secondary_grocery_robustness
+optional: true
+raw_dir: data/raw/tafeng
+processed_dir: data/processed/tafeng
+category_columns:
+  primary: product_subclass
+cleaning:
+  min_focal_items: 4

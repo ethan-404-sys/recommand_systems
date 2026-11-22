@@ -1,0 +1,23 @@
+# Level 1: Independent Scorers (Table 3 & Appendix B)
+level: L1
+methods:
+  - name: SASRec
+    citation: "Kang & McAuley 2018"
+    uses: {H: true, O: true, categories: false}
+    role: "Standard sequential scorer; O items appended as latest session tokens"
+    hyperparams:
+      d_model: 256
+      n_heads: 4
+      n_layers: 2
+      dropout: 0.2
+  - name: BCT
+    full_name: "Basket-Conditional Transformer"
+    uses: {H: true, O: true, categories: false}
+    role: "Native one-pass top-K scorer; shares AR-Gen permutation-invariant Transformer backbone"
+    hyperparams:
+      d_model: 256
+      n_heads: 4
+      n_layers: 4
+      dropout: 0.1
+      tied_output_embeddings: true
+      history_freq_buckets: true

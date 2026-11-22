@@ -1,0 +1,316 @@
+{
+  "dataset": "complete_journey",
+  "k": 10,
+  "n_methods": 10,
+  "methods": [
+    "Pop",
+    "GP-TopFreq",
+    "TIFU-KNN",
+    "SASRec",
+    "BCT",
+    "MMR",
+    "DPP",
+    "Coverage-Greedy",
+    "Pairwise-Greedy",
+    "Type-then-Item"
+  ],
+  "regimes": {
+    "half_basket_main": {
+      "n_test_orders": 1590,
+      "spearman_all": {
+        "spearman_rho": 0.9999999999999999,
+        "se": 0.007322922670396147,
+        "ci_low": 0.9757575757575757,
+        "ci_high": 0.9999999999999999,
+        "n_methods": 10,
+        "n_users": 1590
+      },
+      "spearman_no_pop": {
+        "spearman_rho": 1.0,
+        "se": 0.010054807839608729,
+        "ci_low": 0.9666666666666667,
+        "ci_high": 1.0,
+        "n_methods": 9,
+        "n_users": 1590
+      },
+      "target_subsets_table6": {
+        "all": {
+          "n_orders": 1590,
+          "bct_recall": 0.03499720106809967,
+          "bct_catcov": 0.040417325392172604,
+          "cov_greedy_recall": 0.04080329606604011,
+          "cov_greedy_catcov": 0.0473429837986854,
+          "spearman_rho": 0.9999999999999999,
+          "ci_low": 0.9757575757575757,
+          "ci_high": 0.9999999999999999
+        },
+        "repeat": {
+          "n_orders": 1329,
+          "bct_recall": 0.06561927690115366,
+          "bct_catcov": 0.07187891055522315,
+          "cov_greedy_recall": 0.07812494467124337,
+          "cov_greedy_catcov": 0.08603000944449198,
+          "spearman_rho": 0.9999999999999999,
+          "ci_low": 0.9878787878787878,
+          "ci_high": 0.9999999999999999
+        },
+        "new_explore": {
+          "n_orders": 1438,
+          "bct_recall": 0.00048678720445062584,
+          "bct_catcov": 0.000521557719054242,
+          "cov_greedy_recall": 0.00037088548910523873,
+          "cov_greedy_catcov": 0.00040565600370885484,
+          "spearman_rho": 0.9878048780487806,
+          "ci_low": 0.9627329192546584,
+          "ci_high": 1.0
+        },
+        "high_pop": {
+          "n_orders": 1543,
+          "bct_recall": 0.04042925682707057,
+          "bct_catcov": 0.04546039481518028,
+          "cov_greedy_recall": 0.046935058031220986,
+          "cov_greedy_catcov": 0.05308142997194055,
+          "spearman_rho": 0.9999999999999999,
+          "ci_low": 0.9757575757575757,
+          "ci_high": 0.9999999999999999
+        },
+        "low_pop": {
+          "n_orders": 865,
+          "bct_recall": 0.00980732177263969,
+          "bct_catcov": 0.010220704151339988,
+          "cov_greedy_recall": 0.007891549683457198,
+          "cov_greedy_catcov": 0.008304932062157495,
+          "spearman_rho": 0.9999999999999999,
+          "ci_low": 0.9757575757575757,
+          "ci_high": 1.0
+        }
+      },
+      "model_selection_table7": {
+        "candidate_methods": [
+          "Pop",
+          "GP-TopFreq",
+          "TIFU-KNN",
+          "SASRec",
+          "BCT",
+          "MMR",
+          "DPP",
+          "Coverage-Greedy",
+          "Pairwise-Greedy",
+          "Type-then-Item"
+        ],
+        "chosen_by_val_recall": "TIFU-KNN",
+        "chosen_by_val_catcov": "TIFU-KNN",
+        "test_delta_catcov": {
+          "mean": 0.0,
+          "se": 0.0,
+          "ci_low": 0.0,
+          "ci_high": 0.0
+        },
+        "test_delta_recall": {
+          "mean": 0.0,
+          "se": 0.0,
+          "ci_low": 0.0,
+          "ci_high": 0.0
+        }
+      }
+    },
+    "leave_multi_m3": {
+      "n_test_orders": 1590,
+      "spearman_all": {
+        "spearman_rho": 0.9999999999999999,
+        "se": 0.006062010376799995,
+        "ci_low": 0.9878787878787878,
+        "ci_high": 0.9999999999999999,
+        "n_methods": 10,
+        "n_users": 1590
+      },
+      "spearman_no_pop": {
+        "spearman_rho": 1.0,
+        "se": 0.00830821675904532,
+        "ci_low": 0.9833333333333333,
+        "ci_high": 1.0,
+        "n_methods": 9,
+        "n_users": 1590
+      },
+      "target_subsets_table6": {
+        "all": {
+          "n_orders": 1590,
+          "bct_recall": 0.03354297693920335,
+          "bct_catcov": 0.03563941299790356,
+          "cov_greedy_recall": 0.03563941299790356,
+          "cov_greedy_catcov": 0.03794549266247379,
+          "spearman_rho": 0.9999999999999999,
+          "ci_low": 0.9878787878787878,
+          "ci_high": 0.9999999999999999
+        },
+        "repeat": {
+          "n_orders": 1207,
+          "bct_recall": 0.06241369787351561,
+          "bct_catcov": 0.06489919911626622,
+          "cov_greedy_recall": 0.06738470035901684,
+          "cov_greedy_catcov": 0.06973211819939243,
+          "spearman_rho": 0.9999999999999999,
+          "ci_low": 0.9848069807617046,
+          "ci_high": 0.9999999999999999
+        },
+        "new_explore": {
+          "n_orders": 1345,
+          "bct_recall": 0.0004956629491945476,
+          "bct_catcov": 0.0006195786864931845,
+          "cov_greedy_recall": 0.0004956629491945476,
+          "cov_greedy_catcov": 0.0006195786864931845,
+          "spearman_rho": 1.0,
+          "ci_low": 0.9249999999999999,
+          "ci_high": 1.0
+        },
+        "high_pop": {
+          "n_orders": 1548,
+          "bct_recall": 0.03929801894918174,
+          "bct_catcov": 0.04112833763996555,
+          "cov_greedy_recall": 0.04220499569336778,
+          "cov_greedy_catcov": 0.04435831180017226,
+          "spearman_rho": 0.9878787878787878,
+          "ci_low": 0.9878787878787878,
+          "ci_high": 0.9999999999999999
+        },
+        "low_pop": {
+          "n_orders": 569,
+          "bct_recall": 0.006151142355008787,
+          "bct_catcov": 0.006151142355008787,
+          "cov_greedy_recall": 0.0035149384885764497,
+          "cov_greedy_catcov": 0.0035149384885764497,
+          "spearman_rho": 1.0,
+          "ci_low": 0.9627329192546584,
+          "ci_high": 1.0
+        }
+      },
+      "model_selection_table7": {
+        "candidate_methods": [
+          "Pop",
+          "GP-TopFreq",
+          "TIFU-KNN",
+          "SASRec",
+          "BCT",
+          "MMR",
+          "DPP",
+          "Coverage-Greedy",
+          "Pairwise-Greedy",
+          "Type-then-Item"
+        ],
+        "chosen_by_val_recall": "TIFU-KNN",
+        "chosen_by_val_catcov": "TIFU-KNN",
+        "test_delta_catcov": {
+          "mean": 0.0,
+          "se": 0.0,
+          "ci_low": 0.0,
+          "ci_high": 0.0
+        },
+        "test_delta_recall": {
+          "mean": 0.0,
+          "se": 0.0,
+          "ci_low": 0.0,
+          "ci_high": 0.0
+        }
+      }
+    },
+    "leave_one": {
+      "n_test_orders": 1590,
+      "spearman_all": {
+        "spearman_rho": 0.9999999999999999,
+        "se": 1.0393716903863835e-16,
+        "ci_low": 0.9999999999999999,
+        "ci_high": 1.0,
+        "n_methods": 10,
+        "n_users": 1590
+      },
+      "spearman_no_pop": {
+        "spearman_rho": 1.0,
+        "se": 0.0,
+        "ci_low": 1.0,
+        "ci_high": 1.0,
+        "n_methods": 9,
+        "n_users": 1590
+      },
+      "target_subsets_table6": {
+        "all": {
+          "n_orders": 1590,
+          "bct_recall": 0.038364779874213835,
+          "bct_catcov": 0.038364779874213835,
+          "cov_greedy_recall": 0.040880503144654086,
+          "cov_greedy_catcov": 0.040880503144654086,
+          "spearman_rho": 0.9999999999999999,
+          "ci_low": 0.9999999999999999,
+          "ci_high": 1.0
+        },
+        "repeat": {
+          "n_orders": 740,
+          "bct_recall": 0.08243243243243244,
+          "bct_catcov": 0.08243243243243244,
+          "cov_greedy_recall": 0.08783783783783784,
+          "cov_greedy_catcov": 0.08783783783783784,
+          "spearman_rho": 0.9999999999999999,
+          "ci_low": 0.9999999999999999,
+          "ci_high": 1.0
+        },
+        "new_explore": {
+          "n_orders": 850,
+          "bct_recall": 0.0,
+          "bct_catcov": 0.0,
+          "cov_greedy_recall": 0.0,
+          "cov_greedy_catcov": 0.0,
+          "spearman_rho": 1.0,
+          "ci_low": 0.9999999999999998,
+          "ci_high": 1.0
+        },
+        "high_pop": {
+          "n_orders": 1318,
+          "bct_recall": 0.04628224582701062,
+          "bct_catcov": 0.04628224582701062,
+          "cov_greedy_recall": 0.04931714719271624,
+          "cov_greedy_catcov": 0.04931714719271624,
+          "spearman_rho": 0.9999999999999999,
+          "ci_low": 0.9999999999999999,
+          "ci_high": 1.0
+        },
+        "low_pop": {
+          "n_orders": 272,
+          "bct_recall": 0.0,
+          "bct_catcov": 0.0,
+          "cov_greedy_recall": 0.0,
+          "cov_greedy_catcov": 0.0,
+          "spearman_rho": 1.0,
+          "ci_low": 0.9999999999999998,
+          "ci_high": 1.0
+        }
+      },
+      "model_selection_table7": {
+        "candidate_methods": [
+          "Pop",
+          "GP-TopFreq",
+          "TIFU-KNN",
+          "SASRec",
+          "BCT",
+          "MMR",
+          "DPP",
+          "Coverage-Greedy",
+          "Pairwise-Greedy",
+          "Type-then-Item"
+        ],
+        "chosen_by_val_recall": "TIFU-KNN",
+        "chosen_by_val_catcov": "TIFU-KNN",
+        "test_delta_catcov": {
+          "mean": 0.0,
+          "se": 0.0,
+          "ci_low": 0.0,
+          "ci_high": 0.0
+        },
+        "test_delta_recall": {
+          "mean": 0.0,
+          "se": 0.0,
+          "ci_low": 0.0,
+          "ci_high": 0.0
+        }
+      }
+    }
+  }
+}

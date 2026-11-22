@@ -1,0 +1,26 @@
+{
+  "half_basket_main": {
+    "n_orders": 1590,
+    "target_in_pool_rate": 0.39951157262123443,
+    "attainable_hits_k10": 3.0075471698113208,
+    "attainable_recall_k10": 0.3950078844132418,
+    "attainable_covered_categories_k10": 2.7358490566037736,
+    "attainable_catcov_k10": 0.4234619010301175
+  },
+  "leave_multi_m3": {
+    "n_orders": 1590,
+    "target_in_pool_rate": 0.39245283018867927,
+    "attainable_hits_k10": 1.1773584905660377,
+    "attainable_recall_k10": 0.39245283018867927,
+    "attainable_covered_categories_k10": 1.1213836477987422,
+    "attainable_catcov_k10": 0.40901467505241085
+  },
+  "leave_one": {
+    "n_orders": 1590,
+    "target_in_pool_rate": 0.4069182389937107,
+    "attainable_hits_k10": 0.4069182389937107,
+    "attainable_recall_k10": 0.4069182389937107,
+    "attainable_covered_categories_k10": 0.4069182389937107,
+    "attainable_catcov_k10": 0.4069182389937107
+  }
+}

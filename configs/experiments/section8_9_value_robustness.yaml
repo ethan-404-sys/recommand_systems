@@ -1,0 +1,27 @@
+# Section 8: Economic Value & Section 9: Robustness
+economic_value:
+  dataset: complete_journey
+  k: 10
+  pool_size: 200
+  promotional_slots_p: [0, 1, 2, 3]
+  conversion_sensitivity_grid: [0.05, 0.10, 0.20, 0.30]
+  outputs:
+    figures: [fig12_revenue_and_promotional_slots]
+
+robustness:
+  settings:
+    - instacart_main
+    - instacart_three_extra_masks
+    - instacart_retriever_no_bct
+    - instacart_pool_500
+    - instacart_sequential_masking
+    - instacart_department_categories
+    - instacart_uncalibrated_coverage_greedy
+    - complete_journey_main
+    - complete_journey_anonymized_names
+    - online_retail_ii_recall
+    - tafeng_optional
+    - amazon_grocery_future_interest
+  selected_methods: [BCT, Coverage-Greedy, AR-Gen, LLM-SID-Gen]
+  outputs:
+    tables: [table11_robustness]

@@ -1,0 +1,7 @@
+pair,hits,n_tied_orders,tie_share_given_bct_hits,mean,se,ci_low,ci_high
+Coverage-Greedy - BCT,1,197,0.8602620087336245,0.0,0.0,0.0,0.0
+Coverage-Greedy - BCT,2,44,0.8461538461538461,0.0,0.0,0.0,0.0
+Coverage-Greedy - BCT,3,12,0.631578947368421,0.0,0.0,0.0,0.0
+Pairwise-Greedy - BCT,1,132,0.5764192139737991,0.0,0.0,0.0,0.0
+Pairwise-Greedy - BCT,2,25,0.4807692307692308,0.0,0.0,0.0,0.0
+Pairwise-Greedy - BCT,3,9,0.47368421052631576,0.0,0.0,0.0,0.0
