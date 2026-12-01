@@ -63,7 +63,8 @@
 
 ### 1. 研究问题重构
 
-- **合并研究问题：** 将原拆分的两个研究方向（购物篮补全 + 关系错配）重新合并，整合为四个核心研究问题，以充实实验版面（详见 [merged_rq_and_abstract_draft.md](merged_rq_and_abstract_draft.md)）。
+- **合并研究问题（更新为 5 个核心 RQ）：** 将原拆分的两个研究方向（购物篮补全 + 关系错配）重新合并：前 4 个 RQ 聚焦错配与失败模式的发现、结构条件与机制分析，**新增 RQ5 专门针对发现的 failure patterns 提出轻量级即插即用（plug-in）的修复方案**（详见 [merged_rq_and_abstract_draft.md](merged_rq_and_abstract_draft.md)）。
+- **聚焦经典 Generative Rec 工作：** 论文题目与分析重心放在经典及前沿生成式推荐方法（如 TIGER、LETTER、ETEGRec、DIGER、LC-Rec、AR-Gen、LLM-SID-Gen 等）；此前的频次统计与启发式方法可少量保留作参照，适当精简篇幅。
 - **拓展购物篮结构分类：** 除历史复购与未购商品分布外，需进一步调研并探究其他常见的购物篮结构分类方法。
 
 ### 2. 论文写作与优化方向
@@ -81,6 +82,7 @@
 - [ ] 补充 NDCG 排名指标的计算
 - [ ] 调整条件生成任务设置，测试不同已知商品数量（1 个、2 个、3 个）下的模型准确性
 - [ ] 调研并拓展其他常见的购物篮结构分类方法
-- [ ] 将原拆分的两个研究问题重新合并，整合为四个核心研究问题（草稿见 [merged_rq_and_abstract_draft.md](merged_rq_and_abstract_draft.md)）
+- [ ] 将原拆分的两个研究问题重新合并，整合为五个核心研究问题（前 4 问分析模式，RQ5 提出面向 failure patterns 的轻量级 plug-in 修复；草稿见 [merged_rq_and_abstract_draft.md](merged_rq_and_abstract_draft.md)）
+- [ ] 精简启发式/统计基线占比，将对比与分析重点放在经典 Generative Rec 工作
 - [ ] 分析大模型在购物篮推荐场景下的失败案例（Bad Case），探究其性能较弱的原因
-- [ ] 尝试通过约束解码、投机解码或 Beam Search 等方式对生成式推荐模型进行优化
+- [ ] 尝试通过约束解码、投机解码或 Beam Search 等轻量级 plug-in 方式对生成式推荐模型进行优化
