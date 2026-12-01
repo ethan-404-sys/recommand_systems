@@ -26,7 +26,10 @@ Research codebase for the Information Systems Research (ISR) study investigating
 
 ## Documentation & Handoff Guides
 
-- **Research Guide (Layout & Argument Blueprint)**: [docs/research_guide.pdf](docs/research_guide.pdf) *(Note: illustrative `†` figures/tables are design placeholders, not empirical results)*
+- **Research Guide — Basket Completion (Proposal A)**: [docs/research_guide.pdf](docs/research_guide.pdf) *(Note: illustrative `†` figures/tables are design placeholders, not empirical results)*
+- **Research Proposal — Relational Misalignment (Proposal B)**: [docs/relational_misalignment_proposal.pdf](docs/relational_misalignment_proposal.pdf) & ISR Draft v0.6 [docs/relational_misalignment_manuscript.pdf](docs/relational_misalignment_manuscript.pdf)
+- **Merged Research Abstract & 4 RQs Draft**: [docs/merged_rq_and_abstract_draft.md](docs/merged_rq_and_abstract_draft.md)
+- **2026-11-30 Group Meeting Summary & Action Items**: [docs/meeting_2026-11-30_summary_and_tasks.md](docs/meeting_2026-11-30_summary_and_tasks.md)
 - **Local Phase 1 Results & Findings**: [docs/phase1_local_results.md](docs/phase1_local_results.md)
 - **Pre-Specified Contrasts & Decision Rules**: [manuscript/notes/pre_specification.md](manuscript/notes/pre_specification.md)
 
