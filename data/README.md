@@ -14,3 +14,4 @@ Raw data files are **not** committed to git. Place downloaded public datasets in
 - `data/processed/`: Leakage-free user histories (`H`), validation orders (with disjoint tuning/calibration/selection user IDs), focal test orders (`B`), fixed random & sequential `(O, T)` masks, and training-only statistics (item popularity, NPMI, clipped lift, triple support).
 - `data/pools/`: Frozen shared candidate pools `A` (`N=200`, `N=500`, and `N=200` without BCT) + per-order pool ceilings.
 - `data/semantic_ids/`: 4-token residual-quantized semantic IDs and candidate-pool trie artifacts for `TIGER-Set`, `LLM-SID-Gen`, and `LLM-Cat->Item`.
+- `data/models/`: Pretrained external model weights used by the recommendation system experiments (e.g., 8B open-weight LLM backbone for L5 `LLM-SID-Gen` / `LLM-Cat->Item` / `LLM-SID-Gen+CovRL`, and text embedding encoder for semantic IDs / Online Retail II pseudo-categories). Gitignored.

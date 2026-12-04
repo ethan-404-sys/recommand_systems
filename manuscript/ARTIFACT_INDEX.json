@@ -1,0 +1,609 @@
+{
+  "schema": "manuscript_part1_v1",
+  "seed": 13,
+  "policy": "Only paths explicitly listed as canonical are release assets. Guidebook-only entries are reference pages, not empirical figures or tables.",
+  "tables": {
+    "1": {
+      "status": "guidebook_only",
+      "paths": [
+        "docs/research_guide.pdf"
+      ],
+      "page": 5,
+      "note": "Positioning table; no standalone export."
+    },
+    "2": {
+      "status": "canonical",
+      "paths": [
+        "outputs/tables/table2_datasets_actual.csv"
+      ]
+    },
+    "3": {
+      "status": "guidebook_only",
+      "paths": [
+        "docs/research_guide.pdf"
+      ],
+      "page": 14,
+      "note": "Method taxonomy; no standalone export."
+    },
+    "4": {
+      "status": "guidebook_only",
+      "paths": [
+        "docs/research_guide.pdf"
+      ],
+      "page": 15,
+      "note": "Metric definitions; no standalone export."
+    },
+    "5": {
+      "A": {
+        "status": "canonical",
+        "paths": [
+          "outputs/tables/instacart/table5a_18_full_se_instacart.csv",
+          "outputs/tables/online_retail_ii/table5a_18_full_se_online_retail_ii.csv",
+          "outputs/tables/complete_journey/table5a_18_full_se_complete_journey.csv"
+        ]
+      },
+      "B": {
+        "status": "canonical",
+        "paths": [
+          "outputs/tables/instacart/table5b_18_instacart.csv",
+          "outputs/tables/online_retail_ii/table5b_18_online_retail_ii.csv",
+          "outputs/tables/complete_journey/table5b_18_complete_journey.csv"
+        ]
+      }
+    },
+    "6": {
+      "status": "canonical",
+      "paths": [
+        "outputs/tables/instacart/table6_composition_full_instacart.csv",
+        "outputs/tables/online_retail_ii/table6_composition_full_online_retail_ii.csv",
+        "outputs/tables/complete_journey/table6_composition_full_complete_journey.csv"
+      ]
+    },
+    "7": {
+      "status": "canonical",
+      "paths": [
+        "outputs/tables/instacart/table7_selection_instacart.csv",
+        "outputs/tables/online_retail_ii/table7_selection_online_retail_ii.csv",
+        "outputs/tables/complete_journey/table7_selection_complete_journey.csv"
+      ]
+    },
+    "8": {
+      "status": "canonical",
+      "paths": [
+        "outputs/tables/instacart/table8_structure_instacart.csv",
+        "outputs/tables/online_retail_ii/table8_structure_online_retail_ii.csv",
+        "outputs/tables/complete_journey/table8_structure_complete_journey.csv"
+      ]
+    },
+    "9": {
+      "A": {
+        "status": "canonical",
+        "paths": [
+          "outputs/tables/instacart/table9a_ablations_instacart.csv",
+          "outputs/tables/online_retail_ii/table9a_ablations_online_retail_ii.csv"
+        ]
+      },
+      "B": {
+        "status": "canonical",
+        "paths": [
+          "outputs/tables/instacart/table9b_stability_tost_instacart.csv",
+          "outputs/tables/online_retail_ii/table9b_stability_tost_online_retail_ii.csv",
+          "outputs/tables/complete_journey/table9b_stability_tost_complete_journey.csv"
+        ]
+      },
+      "B_crossfit_utility": {
+        "status": "canonical",
+        "paths": [
+          "outputs/tables/instacart/table9b_crossfit_utility_instacart.csv",
+          "outputs/tables/online_retail_ii/table9b_crossfit_utility_online_retail_ii.csv",
+          "outputs/tables/complete_journey/table9b_crossfit_utility_complete_journey.csv"
+        ]
+      },
+      "B_nested_sampling": {
+        "status": "canonical",
+        "paths": [
+          "outputs/tables/instacart/table9b_nested_sampling_instacart.csv",
+          "outputs/tables/online_retail_ii/table9b_nested_sampling_online_retail_ii.csv",
+          "outputs/tables/complete_journey/table9b_nested_sampling_complete_journey.csv"
+        ]
+      }
+    },
+    "10": {
+      "status": "canonical",
+      "paths": [
+        "outputs/tables/instacart/table10_unified_ic2k.csv",
+        "outputs/tables/online_retail_ii/table10_unified_or2.csv"
+      ]
+    },
+    "11": {
+      "status": "canonical",
+      "paths": [
+        "outputs/tables/table11_guide_complete.csv"
+      ]
+    },
+    "Online Appendix B1": {
+      "status": "canonical",
+      "paths": [
+        "outputs/tables/instacart/table_b1_paired_vs_bct_instacart.csv",
+        "outputs/tables/online_retail_ii/table_b1_paired_vs_bct_online_retail_ii.csv",
+        "outputs/tables/complete_journey/table_b1_paired_vs_bct_complete_journey.csv"
+      ]
+    }
+  },
+  "figures": {
+    "1": {
+      "status": "guidebook_only",
+      "paths": [
+        "docs/research_guide.pdf"
+      ],
+      "page": 2,
+      "note": "Concept illustration; no standalone export."
+    },
+    "2": {
+      "png": {
+        "status": "canonical",
+        "paths": [
+          "outputs/figures/fig2_simulation.png"
+        ]
+      },
+      "data": {
+        "status": "canonical",
+        "paths": [
+          "outputs/tables/fig2_simulation.csv"
+        ]
+      }
+    },
+    "3": {
+      "status": "guidebook_only",
+      "paths": [
+        "docs/research_guide.pdf"
+      ],
+      "page": 12,
+      "note": "Evaluation design illustration; no standalone export."
+    },
+    "4": {
+      "status": "canonical",
+      "paths": [
+        "outputs/figures/instacart/fig4_rank_bump_18_instacart.png",
+        "outputs/figures/online_retail_ii/fig4_rank_bump_18_online_retail_ii.png",
+        "outputs/figures/complete_journey/fig4_rank_bump_18_complete_journey.png"
+      ]
+    },
+    "5": {
+      "a": {
+        "png": {
+          "status": "canonical",
+          "paths": [
+            "outputs/figures/instacart/fig5a_cond_means_instacart.png",
+            "outputs/figures/online_retail_ii/fig5a_cond_means_online_retail_ii.png",
+            "outputs/figures/complete_journey/fig5a_cond_means_complete_journey.png"
+          ]
+        },
+        "data": {
+          "status": "canonical",
+          "paths": [
+            "outputs/tables/instacart/fig5a_cond_means_instacart.csv",
+            "outputs/tables/online_retail_ii/fig5a_cond_means_online_retail_ii.csv",
+            "outputs/tables/complete_journey/fig5a_cond_means_complete_journey.csv"
+          ]
+        }
+      },
+      "b": {
+        "png": {
+          "status": "canonical",
+          "paths": [
+            "outputs/figures/instacart/fig5b_equal_hits_18_instacart.png",
+            "outputs/figures/online_retail_ii/fig5b_equal_hits_18_online_retail_ii.png",
+            "outputs/figures/complete_journey/fig5b_equal_hits_18_complete_journey.png"
+          ]
+        },
+        "data": {
+          "status": "canonical",
+          "paths": [
+            "outputs/tables/instacart/fig5b_equal_hits_18_instacart.csv",
+            "outputs/tables/online_retail_ii/fig5b_equal_hits_18_online_retail_ii.csv",
+            "outputs/tables/complete_journey/fig5b_equal_hits_18_complete_journey.csv"
+          ]
+        }
+      }
+    },
+    "6": {
+      "status": "canonical",
+      "paths": [
+        "outputs/figures/instacart/fig6_structure_18_instacart.png",
+        "outputs/figures/online_retail_ii/fig6_structure_18_online_retail_ii.png",
+        "outputs/figures/complete_journey/fig6_structure_18_complete_journey.png"
+      ]
+    },
+    "7": {
+      "png": {
+        "status": "canonical",
+        "paths": [
+          "outputs/figures/instacart/fig7_slot_budget_18_instacart.png",
+          "outputs/figures/online_retail_ii/fig7_slot_budget_18_online_retail_ii.png",
+          "outputs/figures/complete_journey/fig7_slot_budget_18_complete_journey.png"
+        ]
+      },
+      "data": {
+        "status": "canonical",
+        "paths": [
+          "outputs/tables/instacart/fig7_slot_budget_18_instacart.csv",
+          "outputs/tables/online_retail_ii/fig7_slot_budget_18_online_retail_ii.csv",
+          "outputs/tables/complete_journey/fig7_slot_budget_18_complete_journey.csv"
+        ]
+      }
+    },
+    "8": {
+      "png": {
+        "status": "canonical",
+        "paths": [
+          "outputs/figures/instacart/fig8_frontiers_instacart.png",
+          "outputs/figures/online_retail_ii/fig8_frontiers_online_retail_ii.png",
+          "outputs/figures/complete_journey/fig8_frontiers_complete_journey.png"
+        ]
+      },
+      "data": {
+        "status": "canonical",
+        "paths": [
+          "outputs/figures/instacart/fig8_frontiers_instacart.csv",
+          "outputs/figures/online_retail_ii/fig8_frontiers_online_retail_ii.csv",
+          "outputs/figures/complete_journey/fig8_frontiers_complete_journey.csv"
+        ]
+      }
+    },
+    "9": {
+      "png": {
+        "status": "canonical",
+        "paths": [
+          "outputs/figures/instacart/fig9_dependence_instacart.png",
+          "outputs/figures/online_retail_ii/fig9_dependence_online_retail_ii.png",
+          "outputs/figures/complete_journey/fig9_dependence_complete_journey.png"
+        ]
+      },
+      "data": {
+        "status": "canonical",
+        "paths": [
+          "outputs/figures/instacart/fig9_dependence_instacart.csv",
+          "outputs/figures/online_retail_ii/fig9_dependence_online_retail_ii.csv",
+          "outputs/figures/complete_journey/fig9_dependence_complete_journey.csv"
+        ]
+      }
+    },
+    "10": {
+      "png": {
+        "status": "canonical",
+        "paths": [
+          "outputs/figures/instacart/fig10_cost_frontier_instacart.png",
+          "outputs/figures/online_retail_ii/fig10_cost_frontier_online_retail_ii.png",
+          "outputs/figures/complete_journey/fig10_cost_frontier_complete_journey.png"
+        ]
+      },
+      "data": {
+        "status": "canonical",
+        "paths": [
+          "outputs/tables/instacart/fig10_cost_frontier_instacart.csv",
+          "outputs/tables/online_retail_ii/fig10_cost_frontier_online_retail_ii.csv",
+          "outputs/tables/complete_journey/fig10_cost_frontier_complete_journey.csv"
+        ]
+      }
+    },
+    "11": {
+      "png": {
+        "status": "canonical",
+        "paths": [
+          "outputs/figures/fig11_history_novelty.png",
+          "outputs/figures/fig11b_selective_routing.png"
+        ]
+      },
+      "data": {
+        "status": "canonical",
+        "paths": [
+          "outputs/tables/instacart/fig11_history_novelty_instacart.csv",
+          "outputs/tables/online_retail_ii/fig11_history_novelty_online_retail_ii.csv",
+          "outputs/tables/complete_journey/fig11_history_novelty_complete_journey.csv"
+        ]
+      },
+      "routing": {
+        "status": "canonical",
+        "paths": [
+          "outputs/tables/instacart/routing_policy_instacart.csv",
+          "outputs/tables/online_retail_ii/routing_policy_online_retail_ii.csv",
+          "outputs/tables/complete_journey/routing_policy_complete_journey.csv"
+        ]
+      }
+    },
+    "12": {
+      "png": {
+        "status": "canonical",
+        "paths": [
+          "outputs/figures/fig12_value_sensitivity.png"
+        ]
+      },
+      "data": {
+        "status": "canonical",
+        "paths": [
+          "outputs/tables/complete_journey/fig12_value_sensitivity.csv"
+        ]
+      }
+    },
+    "App. Fig. 6": {
+      "status": "canonical",
+      "paths": [
+        "outputs/figures/instacart/appendix_fig6_covered_categories_18_instacart.png",
+        "outputs/figures/online_retail_ii/appendix_fig6_covered_categories_18_online_retail_ii.png",
+        "outputs/figures/complete_journey/appendix_fig6_covered_categories_18_complete_journey.png"
+      ]
+    },
+    "App. B Reliability": {
+      "png": {
+        "status": "canonical",
+        "paths": [
+          "outputs/figures/instacart/appendix_b_reliability_diagram.png"
+        ]
+      },
+      "data": {
+        "status": "canonical",
+        "paths": [
+          "outputs/tables/instacart/brier_heldout_reliability.csv"
+        ]
+      }
+    }
+  },
+  "diagnostics": {
+    "C.1": {
+      "status": "canonical",
+      "paths": [
+        "outputs/metrics/diagnostics_instacart_main_N200_seed13.json",
+        "outputs/metrics/diagnostics_online_retail_ii_main_N200_seed13.json",
+        "outputs/metrics/diagnostics_complete_journey_main_N200_seed13.json"
+      ]
+    },
+    "C.2": {
+      "data": {
+        "status": "canonical",
+        "paths": [
+          "outputs/tables/instacart/appendix_c2_probe_instacart.csv",
+          "outputs/tables/online_retail_ii/appendix_c2_probe_online_retail_ii.csv",
+          "outputs/tables/complete_journey/appendix_c2_probe_complete_journey.csv"
+        ]
+      },
+      "summary": {
+        "status": "canonical",
+        "paths": [
+          "outputs/tables/instacart/appendix_c2_probe_summary_instacart.json",
+          "outputs/tables/online_retail_ii/appendix_c2_probe_summary_online_retail_ii.json",
+          "outputs/tables/complete_journey/appendix_c2_probe_summary_complete_journey.json"
+        ]
+      }
+    },
+    "C.3": {
+      "summary": {
+        "status": "canonical",
+        "paths": [
+          "outputs/tables/instacart/appendix_c3_distributions_instacart.csv",
+          "outputs/tables/online_retail_ii/appendix_c3_distributions_online_retail_ii.csv",
+          "outputs/tables/complete_journey/appendix_c3_distributions_complete_journey.csv"
+        ]
+      },
+      "pmf": {
+        "status": "canonical",
+        "paths": [
+          "outputs/tables/instacart/appendix_c3_full_pmf_instacart.csv",
+          "outputs/tables/online_retail_ii/appendix_c3_full_pmf_online_retail_ii.csv",
+          "outputs/tables/complete_journey/appendix_c3_full_pmf_complete_journey.csv"
+        ]
+      }
+    }
+  },
+  "supplements": {
+    "Section 5.1": {
+      "status": "canonical",
+      "paths": [
+        "outputs/tables/table_sec5_1_descriptives.csv"
+      ]
+    },
+    "Section 8": {
+      "status": "canonical",
+      "paths": [
+        "outputs/tables/complete_journey/table_sec8_conversion_sensitivity_full.csv"
+      ]
+    },
+    "Fig. 11 rep=1.0 routing": {
+      "status": "canonical",
+      "paths": [
+        "outputs/tables/instacart/routing_policy_rep1p0_instacart.csv",
+        "outputs/tables/online_retail_ii/routing_policy_rep1p0_online_retail_ii.csv"
+      ]
+    }
+  },
+  "excluded": {
+    "outputs/tables/table11_guide.csv": {
+      "status": "excluded",
+      "reason": "superseded by table11_guide_complete.csv"
+    },
+    "outputs/tables/table11_robustness.csv": {
+      "status": "excluded",
+      "reason": "pre-Step 8 robustness table"
+    },
+    "outputs/tables/complete_journey/table_sec8_conversion_sensitivity.csv": {
+      "status": "excluded",
+      "reason": "superseded by the two-price conversion supplement"
+    },
+    "outputs/figures/complete_journey/fig12_revenue_and_promotional_slots.png": {
+      "status": "excluded",
+      "reason": "superseded by Phase 10A Fig. 12"
+    },
+    "outputs/tables/instacart/table5a_18_instacart.csv": {
+      "status": "excluded",
+      "reason": "superseded by table5a_18_full_se"
+    },
+    "outputs/tables/instacart/table6_composition_instacart.csv": {
+      "status": "excluded",
+      "reason": "superseded by table6_composition_full"
+    },
+    "outputs/tables/instacart/table9_panel_b_instacart.csv": {
+      "status": "excluded",
+      "reason": "superseded by table9b_stability_tost"
+    },
+    "outputs/tables/instacart/table5_instacart_half_basket_main.csv": {
+      "status": "excluded",
+      "reason": "superseded by Table 5A/B"
+    },
+    "outputs/figures/instacart/fig5_equal_hits_instacart_half_basket_main.png": {
+      "status": "excluded",
+      "reason": "superseded pre-Step 8 figure or noncanonical mask"
+    },
+    "outputs/figures/instacart/fig5_equal_hits_instacart_leave_multi_m3.png": {
+      "status": "excluded",
+      "reason": "superseded pre-Step 8 figure or noncanonical mask"
+    },
+    "outputs/figures/instacart/fig6_metric_reversal_and_gains_by_structure.png": {
+      "status": "excluded",
+      "reason": "superseded pre-Step 8 figure or noncanonical mask"
+    },
+    "outputs/figures/instacart/fig7_slot_budget.png": {
+      "status": "excluded",
+      "reason": "superseded pre-Step 8 figure or noncanonical mask"
+    },
+    "outputs/figures/instacart/app_fig6_covered_categories_count_version.png": {
+      "status": "excluded",
+      "reason": "superseded pre-Step 8 figure or noncanonical mask"
+    },
+    "outputs/figures/instacart/fig4_rank_bump_instacart_half_basket_main.png": {
+      "status": "excluded",
+      "reason": "superseded pre-Step 8 figure or noncanonical mask"
+    },
+    "outputs/tables/instacart/fig5_equal_hits_instacart_half_basket_main.csv": {
+      "status": "excluded",
+      "reason": "legacy CatCov-only equal-hits table"
+    },
+    "outputs/tables/instacart/fig5_equal_hits_instacart_leave_multi_m3.csv": {
+      "status": "excluded",
+      "reason": "legacy CatCov-only equal-hits table"
+    },
+    "outputs/tables/instacart/fig5_equal_hits_instacart_leave_one.csv": {
+      "status": "excluded",
+      "reason": "legacy CatCov-only equal-hits table"
+    },
+    "outputs/tables/online_retail_ii/table5a_18_online_retail_ii.csv": {
+      "status": "excluded",
+      "reason": "superseded by table5a_18_full_se"
+    },
+    "outputs/tables/online_retail_ii/table6_composition_online_retail_ii.csv": {
+      "status": "excluded",
+      "reason": "superseded by table6_composition_full"
+    },
+    "outputs/tables/online_retail_ii/table9_panel_b_online_retail_ii.csv": {
+      "status": "excluded",
+      "reason": "superseded by table9b_stability_tost"
+    },
+    "outputs/tables/online_retail_ii/table5_online_retail_ii_half_basket_main.csv": {
+      "status": "excluded",
+      "reason": "superseded by Table 5A/B"
+    },
+    "outputs/figures/online_retail_ii/fig5_equal_hits_online_retail_ii_half_basket_main.png": {
+      "status": "excluded",
+      "reason": "superseded pre-Step 8 figure or noncanonical mask"
+    },
+    "outputs/figures/online_retail_ii/fig5_equal_hits_online_retail_ii_leave_multi_m3.png": {
+      "status": "excluded",
+      "reason": "superseded pre-Step 8 figure or noncanonical mask"
+    },
+    "outputs/figures/online_retail_ii/fig6_metric_reversal_and_gains_by_structure.png": {
+      "status": "excluded",
+      "reason": "superseded pre-Step 8 figure or noncanonical mask"
+    },
+    "outputs/figures/online_retail_ii/fig7_slot_budget.png": {
+      "status": "excluded",
+      "reason": "superseded pre-Step 8 figure or noncanonical mask"
+    },
+    "outputs/figures/online_retail_ii/app_fig6_covered_categories_count_version.png": {
+      "status": "excluded",
+      "reason": "superseded pre-Step 8 figure or noncanonical mask"
+    },
+    "outputs/figures/online_retail_ii/fig4_rank_bump_online_retail_ii_half_basket_main.png": {
+      "status": "excluded",
+      "reason": "superseded pre-Step 8 figure or noncanonical mask"
+    },
+    "outputs/tables/online_retail_ii/fig5_equal_hits_online_retail_ii_half_basket_main.csv": {
+      "status": "excluded",
+      "reason": "legacy CatCov-only equal-hits table"
+    },
+    "outputs/tables/online_retail_ii/fig5_equal_hits_online_retail_ii_leave_multi_m3.csv": {
+      "status": "excluded",
+      "reason": "legacy CatCov-only equal-hits table"
+    },
+    "outputs/tables/online_retail_ii/fig5_equal_hits_online_retail_ii_leave_one.csv": {
+      "status": "excluded",
+      "reason": "legacy CatCov-only equal-hits table"
+    },
+    "outputs/tables/complete_journey/table5a_18_complete_journey.csv": {
+      "status": "excluded",
+      "reason": "superseded by table5a_18_full_se"
+    },
+    "outputs/tables/complete_journey/table6_composition_complete_journey.csv": {
+      "status": "excluded",
+      "reason": "superseded by table6_composition_full"
+    },
+    "outputs/tables/complete_journey/table9_panel_b_complete_journey.csv": {
+      "status": "excluded",
+      "reason": "superseded by table9b_stability_tost"
+    },
+    "outputs/tables/complete_journey/table5_complete_journey_half_basket_main.csv": {
+      "status": "excluded",
+      "reason": "superseded by Table 5A/B"
+    },
+    "outputs/figures/complete_journey/fig5_equal_hits_complete_journey_half_basket_main.png": {
+      "status": "excluded",
+      "reason": "superseded pre-Step 8 figure or noncanonical mask"
+    },
+    "outputs/figures/complete_journey/fig5_equal_hits_complete_journey_leave_multi_m3.png": {
+      "status": "excluded",
+      "reason": "superseded pre-Step 8 figure or noncanonical mask"
+    },
+    "outputs/figures/complete_journey/fig6_metric_reversal_and_gains_by_structure.png": {
+      "status": "excluded",
+      "reason": "superseded pre-Step 8 figure or noncanonical mask"
+    },
+    "outputs/figures/complete_journey/fig7_slot_budget.png": {
+      "status": "excluded",
+      "reason": "superseded pre-Step 8 figure or noncanonical mask"
+    },
+    "outputs/figures/complete_journey/app_fig6_covered_categories_count_version.png": {
+      "status": "excluded",
+      "reason": "superseded pre-Step 8 figure or noncanonical mask"
+    },
+    "outputs/figures/complete_journey/fig4_rank_bump_complete_journey_half_basket_main.png": {
+      "status": "excluded",
+      "reason": "superseded pre-Step 8 figure or noncanonical mask"
+    },
+    "outputs/tables/complete_journey/fig5_equal_hits_complete_journey_half_basket_main.csv": {
+      "status": "excluded",
+      "reason": "legacy CatCov-only equal-hits table"
+    },
+    "outputs/tables/complete_journey/fig5_equal_hits_complete_journey_leave_multi_m3.csv": {
+      "status": "excluded",
+      "reason": "legacy CatCov-only equal-hits table"
+    },
+    "outputs/tables/complete_journey/fig5_equal_hits_complete_journey_leave_one.csv": {
+      "status": "excluded",
+      "reason": "legacy CatCov-only equal-hits table"
+    },
+    "outputs/tables/instacart/table10_l5_ablations_qwen1p5b_pilot2k_full_instacart.csv": {
+      "status": "excluded",
+      "reason": "input evidence only; use unified Table 10"
+    },
+    "outputs/tables/instacart/table10_decoder_decomposition_step7-ic-2k.csv": {
+      "status": "excluded",
+      "reason": "input evidence only; use unified Table 10"
+    },
+    "outputs/tables/online_retail_ii/table10_l5_ablations_qwen1p5b_full_online_retail_ii.csv": {
+      "status": "excluded",
+      "reason": "input evidence only; use unified Table 10"
+    },
+    "outputs/tables/online_retail_ii/table10_decoder_decomposition_step7-or2-full.csv": {
+      "status": "excluded",
+      "reason": "input evidence only; use unified Table 10"
+    }
+  }
+}

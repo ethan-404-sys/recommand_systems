@@ -1,0 +1,258 @@
+{
+  "ok": true,
+  "dataset": "complete_journey",
+  "pool_tag": "main_N200",
+  "seed": 13,
+  "slates_tag": "phase3_l4",
+  "verified_utc": "2026-11-25T15:53:02Z",
+  "diagnostics_methods_passed": 15,
+  "diagnostics_methods_total": 15,
+  "calibration_brier": {
+    "raw": 0.01627,
+    "calibrated": 0.01404
+  },
+  "regimes": {
+    "half_basket_main": {
+      "n_test_orders": 1590,
+      "n_methods": 15,
+      "spearman_rho": 0.9857,
+      "spearman_ci95": [
+        0.9179,
+        1.0
+      ],
+      "best_recall": {
+        "method": "TIFU-KNN",
+        "value": 0.1301
+      },
+      "best_catcov": {
+        "method": "TIFU-KNN",
+        "value": 0.1433
+      },
+      "bct": {
+        "recall": 0.1157,
+        "catcov": 0.1292
+      },
+      "coverage_greedy": {
+        "recall": 0.1162,
+        "catcov": 0.1307
+      },
+      "ar_gen": {
+        "recall": 0.1138,
+        "catcov": 0.1266
+      },
+      "ar_static": {
+        "recall": 0.115,
+        "catcov": 0.1289
+      },
+      "tiger_set": {
+        "recall": 0.0973,
+        "catcov": 0.1075
+      },
+      "dmsg_h": {
+        "recall": 0.0722,
+        "catcov": 0.0817
+      },
+      "ddbc_h": {
+        "recall": 0.1108,
+        "catcov": 0.1232
+      },
+      "val_selection": {
+        "candidate_methods": [
+          "Pop",
+          "GP-TopFreq",
+          "TIFU-KNN",
+          "SASRec",
+          "BCT",
+          "MMR",
+          "DPP",
+          "Coverage-Greedy",
+          "Pairwise-Greedy",
+          "Type-then-Item",
+          "TIGER-Set",
+          "DMSG-H",
+          "DDBC-H",
+          "AR-Static",
+          "AR-Gen"
+        ],
+        "chosen_by_val_recall": "TIFU-KNN",
+        "chosen_by_val_catcov": "TIFU-KNN",
+        "test_delta_catcov": {
+          "mean": 0.0,
+          "se": 0.0,
+          "ci_low": 0.0,
+          "ci_high": 0.0
+        },
+        "test_delta_recall": {
+          "mean": 0.0,
+          "se": 0.0,
+          "ci_low": 0.0,
+          "ci_high": 0.0
+        }
+      }
+    },
+    "leave_multi_m3": {
+      "n_test_orders": 1590,
+      "n_methods": 15,
+      "spearman_rho": 0.9857,
+      "spearman_ci95": [
+        0.9286,
+        1.0
+      ],
+      "best_recall": {
+        "method": "TIFU-KNN",
+        "value": 0.1308
+      },
+      "best_catcov": {
+        "method": "TIFU-KNN",
+        "value": 0.1398
+      },
+      "bct": {
+        "recall": 0.1178,
+        "catcov": 0.1263
+      },
+      "coverage_greedy": {
+        "recall": 0.1164,
+        "catcov": 0.1252
+      },
+      "ar_gen": {
+        "recall": 0.113,
+        "catcov": 0.1202
+      },
+      "ar_static": {
+        "recall": 0.113,
+        "catcov": 0.1216
+      },
+      "tiger_set": {
+        "recall": 0.1044,
+        "catcov": 0.1113
+      },
+      "dmsg_h": {
+        "recall": 0.0799,
+        "catcov": 0.0862
+      },
+      "ddbc_h": {
+        "recall": 0.1128,
+        "catcov": 0.1192
+      },
+      "val_selection": {
+        "candidate_methods": [
+          "Pop",
+          "GP-TopFreq",
+          "TIFU-KNN",
+          "SASRec",
+          "BCT",
+          "MMR",
+          "DPP",
+          "Coverage-Greedy",
+          "Pairwise-Greedy",
+          "Type-then-Item",
+          "TIGER-Set",
+          "DMSG-H",
+          "DDBC-H",
+          "AR-Static",
+          "AR-Gen"
+        ],
+        "chosen_by_val_recall": "TIFU-KNN",
+        "chosen_by_val_catcov": "TIFU-KNN",
+        "test_delta_catcov": {
+          "mean": 0.0,
+          "se": 0.0,
+          "ci_low": 0.0,
+          "ci_high": 0.0
+        },
+        "test_delta_recall": {
+          "mean": 0.0,
+          "se": 0.0,
+          "ci_low": 0.0,
+          "ci_high": 0.0
+        }
+      }
+    },
+    "leave_one": {
+      "n_test_orders": 1590,
+      "n_methods": 15,
+      "spearman_rho": 1.0,
+      "spearman_ci95": [
+        1.0,
+        1.0
+      ],
+      "best_recall": {
+        "method": "TIFU-KNN",
+        "value": 0.1403
+      },
+      "best_catcov": {
+        "method": "TIFU-KNN",
+        "value": 0.1403
+      },
+      "bct": {
+        "recall": 0.1308,
+        "catcov": 0.1308
+      },
+      "coverage_greedy": {
+        "recall": 0.1277,
+        "catcov": 0.1277
+      },
+      "ar_gen": {
+        "recall": 0.1214,
+        "catcov": 0.1214
+      },
+      "ar_static": {
+        "recall": 0.1201,
+        "catcov": 0.1201
+      },
+      "tiger_set": {
+        "recall": 0.1119,
+        "catcov": 0.1119
+      },
+      "dmsg_h": {
+        "recall": 0.078,
+        "catcov": 0.078
+      },
+      "ddbc_h": {
+        "recall": 0.1189,
+        "catcov": 0.1189
+      },
+      "val_selection": {
+        "candidate_methods": [
+          "Pop",
+          "GP-TopFreq",
+          "TIFU-KNN",
+          "SASRec",
+          "BCT",
+          "MMR",
+          "DPP",
+          "Coverage-Greedy",
+          "Pairwise-Greedy",
+          "Type-then-Item",
+          "TIGER-Set",
+          "DMSG-H",
+          "DDBC-H",
+          "AR-Static",
+          "AR-Gen"
+        ],
+        "chosen_by_val_recall": "TIFU-KNN",
+        "chosen_by_val_catcov": "TIFU-KNN",
+        "test_delta_catcov": {
+          "mean": 0.0,
+          "se": 0.0,
+          "ci_low": 0.0,
+          "ci_high": 0.0
+        },
+        "test_delta_recall": {
+          "mean": 0.0,
+          "se": 0.0,
+          "ci_low": 0.0,
+          "ci_high": 0.0
+        }
+      }
+    }
+  },
+  "optional_artifacts": {
+    "Study 2": "PASS",
+    "Study 3 Panel B summary": "PASS",
+    "Study 3 Panel B (Table 9)": "PASS",
+    "Section 8": "PASS"
+  },
+  "warnings": [],
+  "errors": []
+}
