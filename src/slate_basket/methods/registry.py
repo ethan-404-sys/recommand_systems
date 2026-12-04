@@ -81,3 +81,12 @@ STAGE_C_METHOD_REGISTRY = register_method_spec(
 STAGE_C_METHOD_REGISTRY = register_method_spec(
     _formal("sasrec_next", "L1", "independent"), registry=STAGE_C_METHOD_REGISTRY
 )
+
+STAGE_D_METHOD_REGISTRY = MappingProxyType({})
+for _stage_d_spec in (
+    _formal("hstu_atomic_next", "L1", "independent"),
+    _formal("lc_rec_qwen15_lora_next", "L5", "llm"),
+    _formal("etegrec_next", "L4", "generative"),
+    _formal("diger_frqud_fixed_next", "L4", "generative"),
+):
+    STAGE_D_METHOD_REGISTRY = register_method_spec(_stage_d_spec, registry=STAGE_D_METHOD_REGISTRY)
