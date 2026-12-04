@@ -16,9 +16,11 @@ from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import cached_property
 from html import unescape
 from itertools import accumulate, groupby
 from pathlib import Path
+from types import MappingProxyType
 
 import pandas as pd
 
@@ -98,6 +100,9 @@ _SPEC_ALIASES = {"battery": "battery_model", "battery_type": "battery_model",
 _REL_ID = re.compile(r"[A-Z0-9_-]+", re.I)
 _REL_URL = re.compile(r"/(?:dp|gp/product)/([a-z0-9]{10})(?:[/?#]|$)", re.I)
 _ROLE_WEIGHTS = ("tuning", "calibration", "selection"), (4, 3, 3)
+_EMPTY_SPECS = MappingProxyType({})
+_EMPTY_LABELS = frozenset()
+TRAIN_COMPAT_RULE_SOURCE = "train_text_interface"
 
 
 def _values(value):
@@ -261,24 +266,56 @@ def _structured_interfaces(row):
                     if not _non_interface(part) and not (dim == "mount" and _generic_mount(part)):
                         if normalized := _normalize(dim, part):
                             labels[dim].add(normalized)
-    return {dim: frozenset(v) for dim, v in labels.items()}
+    return {dim: frozenset(v) for dim, v in labels.items()} if labels else _EMPTY_SPECS
 
 
 def _asin(value):
     return next(_values(value), "").upper()
 
 
-def _leaf(row):
-    direct = next(_values(row.get("leaf_category")), "")
-    if direct:
-        return direct
-    raw = row.get("categories") or row.get("category")
+def _category_paths(raw):
     if isinstance(raw, (list, tuple)):
         paths = raw if any(isinstance(x, (list, tuple)) for x in raw) else [raw]
     else:
         paths = [raw]
-    paths = [[v for v in _values(p) if v.casefold() not in {"see more", "show more"}] for p in paths]
-    return " > ".join(min(paths, key=lambda p: (-len(p), [s.casefold() for s in p], p)))
+    return [[v for v in _values(p) if v.casefold() not in {"see more", "show more"}] for p in paths]
+
+
+def _category_path_label(paths):
+    return " > ".join(min(paths, key=lambda p: (-len(p), [s.casefold() for s in p], p), default=()))
+
+
+def _leaf(row):
+    if direct := next(_values(row.get("leaf_category")), ""):
+        return direct
+    return _category_path_label(_category_paths(row.get("categories") or row.get("category")))
+
+
+def normalize_department(department):
+    if department is None:
+        return None
+    if not isinstance(department, str) or not (department := unescape(department).strip()):
+        raise ValueError("Amazon department must be a nonempty category token")
+    return department
+
+
+def _scoped_leaf(row, department_key):
+    """Resolve membership and leaf from the same department-matching paths."""
+    def tokens(path):
+        return [part for label in path for token in label.split(">") if (part := token.strip())]
+
+    def matches(path):
+        return any(part.casefold() == department_key for part in path)
+
+    paths = [path for field in ("categories", "category") for labels in _category_paths(row.get(field))
+             if matches(path := tokens(labels))]
+    direct = next(_values(row.get("leaf_category")), "")
+    explicit = tokens([direct])
+    if len(explicit) == 1 and any(path[-1].casefold() == direct.casefold() for path in paths):
+        return direct  # retain a stable explicit leaf, not an unrelated path or ancestor
+    if matches(explicit) and (len(explicit) > 1 or not paths):
+        paths.append(explicit)
+    return _category_path_label(paths)
 
 
 def _price(value):
@@ -289,10 +326,10 @@ def _price(value):
     return p if math.isfinite(p) and p >= 0 else None
 
 
-def _model_projection(row, child, parent):
+def _model_projection(row, child, parent, *, scoped_leaf=None):
     # Explicit allowlist: never copy the raw record, and never look at specs/options/edges.
     bullets = " ".join(dict.fromkeys(_values([row.get(k) for k in ("bullet_points", "features", "feature")])))
-    return (child or parent, parent, _leaf(row), _price(row.get("price")),
+    return (child or parent, parent, _leaf(row) if scoped_leaf is None else scoped_leaf, _price(row.get("price")),
             " ".join(_values(row.get("title"))), bullets, " ".join(_values(row.get("description"))))
 
 
@@ -338,11 +375,66 @@ def _edge_projection(row):
             for kind, keys in names.items()}
 
 
-@dataclass(frozen=True)
+def _label_set(value):
+    if isinstance(value, str):
+        return frozenset([value]) if value else frozenset()
+    return frozenset(value) if isinstance(value, (list, tuple, set, frozenset)) else frozenset()
+
+
+@dataclass(frozen=True, init=False)
 class CompatibilityOracle:
-    items: pd.DataFrame
+    metadata: pd.DataFrame
     substitute_edges: frozenset[tuple[int, int]]
     complement_edges: frozenset[tuple[int, int]]
+    specs_by_item: Mapping[int, Mapping[str, frozenset[str]]]
+    spec_columns: tuple[str, ...]
+
+    def __init__(self, items, substitute_edges, complement_edges, *, specs_by_item=None, spec_columns=()):
+        columns = tuple(c for c in items if c.startswith("spec__"))
+        if specs_by_item is None:
+            specs_by_item = {i: labels for i, *values in items[["item_idx", *columns]].itertuples(index=False, name=None)
+                             if (labels := {c: v for c, val in zip(columns, values, strict=True) if (v := _label_set(val))})}
+        object.__setattr__(self, "metadata", items.drop(columns=list(columns)) if columns else items)
+        object.__setattr__(self, "specs_by_item", MappingProxyType(specs_by_item))
+        object.__setattr__(self, "spec_columns", columns or tuple(spec_columns))
+        object.__setattr__(self, "substitute_edges", substitute_edges)
+        object.__setattr__(self, "complement_edges", complement_edges)
+
+    @classmethod
+    def from_item_records(cls, records, substitute_edges, complement_edges):
+        specs, columns = {}, dict.fromkeys(f"spec__{dim}" for dim in _KEYS)
+
+        def metadata():
+            for row in records:
+                fields, labels = {}, {}
+                for col, value in row.items():
+                    if col.startswith("spec__"):
+                        columns[col] = None
+                        if label := _label_set(value):
+                            labels[col] = label
+                    else:
+                        fields[col] = value
+                if labels:
+                    specs[row["item_idx"]] = labels
+                yield fields
+
+        return cls(pd.DataFrame.from_records(metadata()), substitute_edges, complement_edges,
+                   specs_by_item=specs, spec_columns=columns)
+
+    def item_records(self):
+        """Stream sparse oracle rows for the prepared cohort, not the dense legacy view."""
+        for values in self.metadata.itertuples(index=False, name=None):
+            row = dict(zip(self.metadata.columns, values, strict=True))
+            yield {**row, **self.specs_for(row["item_idx"])}
+
+    def specs_for(self, item):
+        return self.specs_by_item.get(item, _EMPTY_SPECS)
+
+    @cached_property
+    def items(self):
+        """Backwards-compatible dense view, materialized only on explicit access."""
+        return self.metadata.assign(**{c: [self.specs_for(i).get(c, _EMPTY_LABELS) for i in self.metadata.item_idx]
+                                       for c in self.spec_columns})
 
     def relation(self, anchor, target):
         sub = (anchor, target) in self.substitute_edges
@@ -365,6 +457,10 @@ class NextItemEvent:
 class TrainCompatibilityTable:
     item_attributes: dict[int, dict[str, frozenset[str]]]
     co_purchase_counts: dict[tuple[int, int], int]
+
+    @property
+    def source(self):
+        return TRAIN_COMPAT_RULE_SOURCE
 
     def __call__(self, a, b) -> bool | None:
         return compare_interfaces(self.item_attributes.get(a, {}), self.item_attributes.get(b, {}))
@@ -420,6 +516,7 @@ class AmazonRelationalData:
     interaction_source: str = "2018"
     allow_cross_period_text: bool = False
     n_users_excluded_timestamp_tie: int = 0
+    department: str | None = None
 
     @property
     def items_model(self):
@@ -452,12 +549,35 @@ def train_group_ends(sequence, group_sizes):
     return ends if any(size > 1 for size in group_sizes) else None
 
 
+def _train_transitions(seq, ends):
+    return (zip(seq, seq[1:]) if ends is None else
+            ((a, b) for i, j, k in zip((0, *ends), ends, ends[1:]) for a in seq[i:j] for b in seq[j:k]))
+
+
+def _count_leaf_transition(counts, leaves, a, b):
+    source, target = leaves[a], leaves[b]
+    if source and target and source != target:
+        counts[source, target] += 1
+
+
+def _cooc_accessory_leaves(counts, minimum):
+    complements = defaultdict(set)
+    for (anchor, target), count in counts.items():
+        if count >= minimum:
+            complements[anchor].add(target)
+    return {a: frozenset(b) for a, b in complements.items()}
+
+
+def _validate_min_train_cooc_count(minimum):
+    if type(minimum) is not int or minimum < 2:
+        raise ValueError("min_train_cooc_count must be an integer >= 2")
+
+
 def fit_train_compatibility(items_model, train_sequences, *, accessory_leaves_by_anchor_leaf=None,
                             train_group_sizes=None,
                             min_train_cooc_count=2):
     """Compatibility from train text; directed cross-leaf proxy requires repeated train transitions."""
-    if type(min_train_cooc_count) is not int or min_train_cooc_count < 2:
-        raise ValueError("min_train_cooc_count must be an integer >= 2")
+    _validate_min_train_cooc_count(min_train_cooc_count)
     preregistered = validate_accessory_leaves(accessory_leaves_by_anchor_leaf)
     train_items = {i for seq in train_sequences.values() for i in seq}
     eligible = items_model[items_model.item_idx.isin(train_items)]
@@ -468,27 +588,19 @@ def fit_train_compatibility(items_model, train_sequences, *, accessory_leaves_by
     leaf_counts = Counter()
     for user, seq in train_sequences.items():
         ends = train_group_ends(seq, train_group_sizes.get(user) if train_group_sizes is not None else None)
-        transitions = (zip(seq, seq[1:]) if ends is None else
-                       ((a, b) for i, j, k in zip((0, *ends), ends, ends[1:])
-                        for a in seq[i:j] for b in seq[j:k]))
-        for a, b in transitions:
+        for a, b in _train_transitions(seq, ends):
             edge_counts[a, b] += 1
-            if preregistered is None and leaves[a] and leaves[b] and leaves[a] != leaves[b]:
-                leaf_counts[leaves[a], leaves[b]] += 1
+            if preregistered is None:
+                _count_leaf_transition(leaf_counts, leaves, a, b)
     table = TrainCompatibilityTable(attrs, dict(edge_counts))
-    if preregistered is not None:
-        return table, preregistered
-    complements = defaultdict(set)
-    for (anchor, target), count in leaf_counts.items():
-        if count >= min_train_cooc_count:
-            complements[anchor].add(target)
-    return table, {a: frozenset(b) for a, b in complements.items()}
+    return table, preregistered if preregistered is not None else _cooc_accessory_leaves(leaf_counts, min_train_cooc_count)
 
 
-def _catalog(meta_2018, meta_2023, *, interaction_source, allow_cross_period_text):
+def _catalog(meta_2018, meta_2023, *, interaction_source, allow_cross_period_text, department=None):
     if interaction_source not in {"2018", "2023"}:
         raise ValueError("interaction_source must be '2018' or '2023'")
     period = int(interaction_source)
+    department_key = department.casefold() if department is not None else None
     projections = {}
     aliases_by_year = {y: defaultdict(set) for y in (2018, 2023)}
     edge_sets = {"substitute": defaultdict(set), "complement": defaultdict(set)}
@@ -497,6 +609,9 @@ def _catalog(meta_2018, meta_2023, *, interaction_source, allow_cross_period_tex
     years = {2018: set(), 2023: set()}
     for year, path in ((2023, meta_2023), (2018, meta_2018)):
         for row in stream_amazon_records(path):
+            scoped_leaf = _scoped_leaf(row, department_key) if department_key is not None else None
+            if scoped_leaf == "":
+                continue
             child = _asin(row.get("asin") or row.get("child_asin"))
             parent = _asin(row.get("parent_asin")) or child
             if not parent:
@@ -509,7 +624,7 @@ def _catalog(meta_2018, meta_2023, *, interaction_source, allow_cross_period_tex
             years[year].add(parent)
             if year == period or allow_cross_period_text:
                 key = year, parent
-                proposal = _model_projection(row, child, parent)
+                proposal = _model_projection(row, child, parent, scoped_leaf=scoped_leaf)
                 if key not in projections or _projection_key(proposal) < _projection_key(projections[key]):
                     projections[key] = proposal
             if year == 2018:
@@ -517,13 +632,15 @@ def _catalog(meta_2018, meta_2023, *, interaction_source, allow_cross_period_tex
                     if links:
                         edge_sets[kind][parent].update(links)
             else:
-                variants[parent].update(explicit_children)
+                if explicit_children:
+                    variants[parent].update(explicit_children)
                 for variant, record in [(child, row), *children]:
                     for dim, vals in _structured_interfaces(record).items():
-                        specs[parent][dim] = specs[parent].get(dim, frozenset()) | vals
+                        col = f"spec__{dim}"
+                        specs[parent][col] = specs[parent].get(col, _EMPTY_LABELS) | vals
                         if variant in explicit_children:
                             current = child_specs[parent, variant]
-                            current[dim] = current.get(dim, frozenset()) | vals
+                            current[col] = current.get(col, _EMPTY_LABELS) | vals
     # Do not use future aliases to decide which items exist, assign IDs,
     # or resolve interactions. Only the oracle may join releases.
     aliases = {year: {a: next(iter(parents)) for a, parents in mapping.items()
@@ -550,16 +667,19 @@ def _catalog(meta_2018, meta_2023, *, interaction_source, allow_cross_period_tex
     )
     lookup = {**item_ids, **{a: item_ids[p] for a, p in aliases[period].items()}}
     oracle_rows = []
+    item_specs = {}
     for p, i in item_ids.items():
         modern_id = legacy_to_modern[p] if period == 2018 else p
-        labels = specs.get(modern_id, {})
+        labels = specs.get(modern_id, _EMPTY_SPECS)
+        if labels:
+            item_specs[i] = labels
         known_children = variants.get(modern_id, ())
         child_ids = {c for c in known_children if aliases[2023].get(c) == modern_id}
-        hard_dims = labels.keys() - {"battery_chemistry"}
+        hard_dims = labels.keys() - {"spec__battery_chemistry"}
         value_sets = defaultdict(set)
         child_counts = Counter()
         for child in child_ids:
-            for dim, vals in child_specs.get((modern_id, child), {}).items():
+            for dim, vals in child_specs.get((modern_id, child), _EMPTY_SPECS).items():
                 if dim in hard_dims:
                     value_sets[dim].add(vals)
                     child_counts[dim] += 1
@@ -577,8 +697,7 @@ def _catalog(meta_2018, meta_2023, *, interaction_source, allow_cross_period_tex
                             "explicit_child_variant_evidence": confirmed_mixed or complete,
                             "confirmed_mixed_parent": confirmed_mixed,
                             "n_children_with_structured_evidence": sum((modern_id, c) in child_specs for c in child_ids),
-                            "mixed_parent": mixed,
-                            **{f"spec__{d}": labels.get(d, frozenset()) for d in _KEYS}})
+                            "mixed_parent": mixed})
 
     def map_relation_id(asin):
         historical = aliases[2018].get(asin, asin)
@@ -591,8 +710,9 @@ def _catalog(meta_2018, meta_2023, *, interaction_source, allow_cross_period_tex
                          if (source := map_relation_id(a)) is not None
                          for b in links if (target := map_relation_id(b)) is not None and source != target)
 
-    oracle = CompatibilityOracle(pd.DataFrame.from_records(oracle_rows),
-                                 mapped_edges("substitute"), mapped_edges("complement"))
+    oracle = CompatibilityOracle(pd.DataFrame.from_records(oracle_rows), mapped_edges("substitute"),
+                                 mapped_edges("complement"), specs_by_item=item_specs,
+                                 spec_columns=(f"spec__{dim}" for dim in _KEYS))
     return items, oracle, lookup
 
 
@@ -601,7 +721,7 @@ def _projection_key(projected):
     return (not bool(leaf), -sum(map(bool, text)), asin, leaf, price is None, price or 0, tuple(text))
 
 
-def _interaction_rows(reviews_2018, ratings_2023, lookup, interaction_source):
+def _interaction_rows(reviews_2018, ratings_2023, lookup, interaction_source, *, scoped=False):
     if interaction_source not in {"2018", "2023"}:
         raise ValueError("interaction_source must be '2018' or '2023'")
     legacy = interaction_source == "2018"
@@ -610,15 +730,17 @@ def _interaction_rows(reviews_2018, ratings_2023, lookup, interaction_source):
         raise ValueError(f"Missing Amazon {interaction_source} interaction file")
     for row in stream_amazon_records(path):
         child, parent = _asin(row.get("asin")), _asin(row.get("parent_asin"))
+        item = lookup.get(parent, lookup.get(child, -1))
+        if scoped and item < 0:
+            continue
         user = next(_values(row.get("reviewerID" if legacy else "user_id")), "")
         timestamp = row.get("unixReviewTime" if legacy else "timestamp")
         if (not user or not (child or parent) or not re.fullmatch(r"\d{1,18}", str(timestamp))):
             raise ValueError(f"Malformed Amazon {interaction_source} interaction (user, item or timestamp)")
-        item = lookup.get(parent, lookup.get(child, -1))
         yield user, int(timestamp), child or parent, item
 
 
-def _ordered_user_histories(reviews_2018, ratings_2023, lookup, scratch_dir=None, *, interaction_source="2018"):
+def _ordered_user_histories(reviews_2018, ratings_2023, lookup, scratch_dir=None, *, interaction_source="2018", scoped=False):
     # External grouping/sort: ratings can greatly outnumber catalog items.
     # Exact same-identity duplicates are collapsed. Distinct items at the same
     # time form a group; file order never decides a held-out event or an anchor.
@@ -629,7 +751,7 @@ def _ordered_user_histories(reviews_2018, ratings_2023, lookup, scratch_dir=None
                 user TEXT, stamp INTEGER, identity TEXT, item INTEGER,
                 PRIMARY KEY (user, stamp, identity, item)) WITHOUT ROWID""")
             conn.executemany("INSERT OR IGNORE INTO events (user, stamp, identity, item) VALUES (?, ?, ?, ?)",
-                             _interaction_rows(reviews_2018, ratings_2023, lookup, interaction_source))
+                             _interaction_rows(reviews_2018, ratings_2023, lookup, interaction_source, scoped=scoped))
             conn.commit()
             rows = conn.execute("SELECT user,stamp,item FROM events ORDER BY user,stamp,identity,item")
             for user, records in groupby(rows, key=lambda r: r[0]):
@@ -649,6 +771,11 @@ def _test_event(user, seq):
     return None
 
 
+def _train_prefix(groups):
+    known_groups = [known for group in groups[:-2] if (known := tuple(i for i in group if i >= 0))]
+    return tuple(i for group in known_groups for i in group), tuple(map(len, known_groups))
+
+
 def temporal_next_item_split(users, *, seed=13):
     """Per-user timestamp-grouped train prefix, penultimate val, last test.
 
@@ -664,10 +791,9 @@ def temporal_next_item_split(users, *, seed=13):
         if tied_boundary:
             n_tied += 1
             continue
-        known_groups = [known for group in groups[:-2] if (known := tuple(i for i in group if i >= 0))]
-        train[user] = tuple(i for group in known_groups for i in group)
-        if any(len(group) > 1 for group in known_groups):
-            group_sizes[user] = tuple(map(len, known_groups))
+        train[user], sizes = _train_prefix(groups)
+        if any(size > 1 for size in sizes):
+            group_sizes[user] = sizes
         if len(seq) >= 3:
             if len(groups[-3]) == 1 and groups[-3][0] >= 0:
                 validation.append((user, train[user], seq[-2]))
@@ -686,20 +812,21 @@ def temporal_next_item_split(users, *, seed=13):
 
 def load_amazon_relational(meta_2018, reviews_2018, meta_2023, ratings_2023, *, seed=13, scratch_dir=None,
                            interaction_source="2018", allow_cross_period_text=False,
-                           accessory_leaves_by_anchor_leaf=None, min_train_cooc_count=2):
+                           accessory_leaves_by_anchor_leaf=None, min_train_cooc_count=2, department=None):
+    department = normalize_department(department)
     items, oracle, lookup = _catalog(meta_2018, meta_2023, interaction_source=interaction_source,
-                                     allow_cross_period_text=allow_cross_period_text)
+                                     allow_cross_period_text=allow_cross_period_text, department=department)
     if items.empty:
         raise ValueError("Empty Amazon catalog")
     train, val, test, n_tied, group_sizes = temporal_next_item_split(
         _ordered_user_histories(reviews_2018, ratings_2023, lookup, scratch_dir,
-                                interaction_source=interaction_source), seed=seed)
+                                interaction_source=interaction_source, scoped=department is not None), seed=seed)
     compat, leaves = fit_train_compatibility(items, train, accessory_leaves_by_anchor_leaf=accessory_leaves_by_anchor_leaf,
                                             train_group_sizes=group_sizes,
                                             min_train_cooc_count=min_train_cooc_count)
     source = "train_cross_leaf_cooc" if accessory_leaves_by_anchor_leaf is None else "preregistered"
     model = AmazonModelData(items, train, compat, leaves, source, min_train_cooc_count, group_sizes)
-    return AmazonRelationalData(model, oracle, val, test, interaction_source, allow_cross_period_text, n_tied)
+    return AmazonRelationalData(model, oracle, val, test, interaction_source, allow_cross_period_text, n_tied, department)
 
 
 def make_prediction_request(user_id, history, candidate_pool, *, candidate_categories=None, item_prices=None,
@@ -714,20 +841,28 @@ def make_prediction_request(user_id, history, candidate_pool, *, candidate_categ
 
 def audit_amazon_cross_version_join(data: AmazonRelationalData):
     """Coverage and worst-case mixed-rate gate on the full same-period catalog."""
-    return {**_summarize_join(data.items_model, data.compatibility_oracle, data.test),
+    counts = _collect_audit_events(data.compatibility_oracle, data.test)
+    return {**_summarize_join(data.items_model, data.compatibility_oracle, data.model.complement_leaves_by_leaf, *counts),
             "n_users_excluded_timestamp_tie": data.n_users_excluded_timestamp_tie,
-            "interaction_source": data.interaction_source, "allow_cross_period_text": data.allow_cross_period_text}
+            "interaction_source": data.interaction_source, "allow_cross_period_text": data.allow_cross_period_text,
+            "department": data.department}
 
 
 def audit_amazon_cross_version_files(meta_2018, reviews_2018, meta_2023, ratings_2023, *, scratch_dir=None,
-                                     interaction_source="2018", allow_cross_period_text=False):
+                                     interaction_source="2018", allow_cross_period_text=False, department=None,
+                                     accessory_leaves_by_anchor_leaf=None, min_train_cooc_count=2):
     """Audit without retaining per-user train, validation or test tables in RAM."""
+    department = normalize_department(department)
+    _validate_min_train_cooc_count(min_train_cooc_count)
+    preregistered = validate_accessory_leaves(accessory_leaves_by_anchor_leaf)
     items, oracle, lookup = _catalog(meta_2018, meta_2023, interaction_source=interaction_source,
-                                     allow_cross_period_text=allow_cross_period_text)
+                                     allow_cross_period_text=allow_cross_period_text, department=department)
     if items.empty:
         raise ValueError("Empty Amazon catalog")
     histories = _ordered_user_histories(reviews_2018, ratings_2023, lookup, scratch_dir,
-                                        interaction_source=interaction_source)
+                                        interaction_source=interaction_source, scoped=department is not None)
+    leaves = dict(zip(items.item_idx, items.leaf_category, strict=True))
+    leaf_counts = Counter()
     n_tied = 0
 
     def test_events():
@@ -736,28 +871,47 @@ def audit_amazon_cross_version_files(meta_2018, reviews_2018, meta_2023, ratings
             seq, tied_boundary = _split_sequence(groups)
             if tied_boundary:
                 n_tied += 1
-            elif event := _test_event(user, seq):
+                continue
+            if preregistered is None:
+                train, sizes = _train_prefix(groups)
+                for a, b in _train_transitions(train, train_group_ends(train, sizes)):
+                    _count_leaf_transition(leaf_counts, leaves, a, b)
+            if event := _test_event(user, seq):
                 yield event
 
-    audit = _summarize_join(items, oracle, test_events())
+    counts = _collect_audit_events(oracle, test_events())
+    complements = preregistered if preregistered is not None else _cooc_accessory_leaves(leaf_counts, min_train_cooc_count)
+    audit = _summarize_join(items, oracle, complements, *counts)
     return {**audit, "n_users_excluded_timestamp_tie": n_tied,
-            "interaction_source": interaction_source, "allow_cross_period_text": allow_cross_period_text}
+            "interaction_source": interaction_source, "allow_cross_period_text": allow_cross_period_text,
+            "department": department}
 
 
-def _summarize_join(items_model, oracle, test_events):
-    catalog = oracle.items
-    spec_cols = [c for c in catalog if c.startswith("spec__")]
-    comp_anchors = Counter()
+def _collect_audit_events(oracle, test_events):
+    # Bound the streaming audit by distinct graph edges, not by number of users.
+    pairs = Counter()
     n_test, n_unmapped_target = 0, 0
     for event in test_events:
         n_test += 1
         n_unmapped_target += event.target_item < 0
-        if oracle.relation(event.history[-1], event.target_item) == "complement":
-            comp_anchors[event.history[-1]] += 1
+        pair = event.history[-1], event.target_item
+        if pair in oracle.complement_edges:
+            pairs[pair] += 1
+    return pairs, n_test, n_unmapped_target
+
+
+def _summarize_join(items_model, oracle, complement_leaves, pairs, n_test, n_unmapped_target):
+    from slate_basket.evaluation.compatibility import RELATION_DEFINITION, classify_next_item_relation
+
+    catalog = oracle.metadata
+    leaf_by_item = dict(zip(items_model.item_idx, items_model.leaf_category, strict=True))
+    comp_anchors = Counter()
+    for (anchor, target), count in pairs.items():
+        if classify_next_item_relation(anchor, target, oracle, leaf_by_item, complement_leaves) == "complement":
+            comp_anchors[anchor] += count
 
     def audit_group(rows):
-        has_specs = rows[spec_cols].apply(lambda s: s.map(bool)).any(axis=1)
-        known = int(has_specs.sum())
+        known = sum(i in oracle.specs_by_item for i in rows.item_idx)
         # Catalog items stay historical, but an oracle parent contributes one
         # evidence unit per leaf even when many historical child ASINs join it.
         parents = rows.drop_duplicates("oracle_parent_asin")
@@ -796,16 +950,15 @@ def _summarize_join(items_model, oracle, test_events):
     # Post-hoc field-vs-text check only, never used to fit deployment attributes.
     text = items_model.set_index("item_idx")
     n_compared, n_equal = 0, 0
-    compared = catalog[catalog[spec_cols].apply(lambda s: s.map(bool)).any(axis=1)]
-    compare_items = text.loc[compared.item_idx]
+    compare_items = text.loc[list(oracle.specs_by_item)]
     for present, structured in zip(strict_amazon_item_texts(compare_items),
-                                    compared[spec_cols].itertuples(index=False, name=None), strict=True):
+                                   oracle.specs_by_item.values(), strict=True):
         if present:
             inferred = extract_text_interfaces(present)
             n_compared += 1
-            n_equal += all(inferred.get(col[6:]) == label for col, label in zip(spec_cols, structured, strict=True)
-                           if label)
-    return {**total, "n_test_events": n_test, "n_unmapped_test_targets": n_unmapped_target,
+            n_equal += all(inferred.get(col[6:]) == label for col, label in structured.items())
+    return {**total, "relation_definition": RELATION_DEFINITION,
+            "n_test_events": n_test, "n_unmapped_test_targets": n_unmapped_target,
             "n_complement_test_events": comp_n, "complement_gate_passed": comp_n >= 2000,
             "n_qualified_leaves": len(qualified), "n_complement_test_events_in_qualified_leaves": qualified_n,
             "scientific_gate_passed": gate,

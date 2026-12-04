@@ -27,6 +27,7 @@ from slate_basket.models.l4_generative.diger import DIGERConfig, DIGERRecommende
 from slate_basket.models.l4_generative.etegrec import ETEGRecRecommender, symmetric_kl_loss
 from slate_basket.models.l4_generative.t5_sid_backbone import T5SIDConfig
 from slate_basket.models.l4_generative.tiger import NextItemFitConfig, _next_item_batches
+from slate_basket.models.l5_llm import lc_rec
 from slate_basket.models.l5_llm.lc_rec import LCRecConfig, LCRecRecommender, LCRecRQVAETokenizer, build_lc_rec_multitask_examples
 from slate_basket.models.l5_llm.semantic_ids import strict_amazon_item_texts
 from slate_basket.models.tokenizers.rq_vae import RQVAEConfig, disambiguate_codes
@@ -174,6 +175,44 @@ def test_lc_rec_strict_core_three_tasks_and_ties():
     assert {e.response for e in examples if e.task == "sequential" and tied_prefix in e.prompt
             and e.prompt.endswith(f"{tied_prefix}\nNext item index:")} == {
                 "<s0_0><s1_0><s2_1><s3_0>", "<s0_0><s1_0><s2_1><s3_1>"}
+
+
+def test_lc_rec_caps_compact_examples_and_renders_only_when_batched(monkeypatch):
+    catalog, sids, train = lc_catalog()
+    # A very long history increases eligible transitions, but the cap stores
+    # only offset triples and prompts render at the requested batch boundary.
+    train["v"] *= 80
+    rendered = []
+    original = lc_rec.LCRecExample
+
+    def trace(*args):
+        example = original(*args)
+        rendered.append(example)
+        return example
+
+    monkeypatch.setattr(lc_rec, "LCRecExample", trace)
+    opts = {"max_examples": 5, "max_history": 3, "seed": 27, "train_group_sizes": {"u": (2, 2, 1)}}
+    bounded = build_lc_rec_multitask_examples(catalog, sids, train, **opts)
+    again = build_lc_rec_multitask_examples(catalog, sids, train, **opts)
+    assert not rendered and len(bounded) == 5 and bounded.refs == again.refs
+    assert len(bounded.refs) == 15 and len(bounded.seqs) == len(train)
+    assert bounded[0] == again[0] and len(rendered) == 2
+    base, tokenizer = tiny_qwen(False)
+    recommender = LCRecRecommender(sids, model=base, tokenizer=tokenizer,
+                                  config=LCRecConfig(epochs=2, batch_size=2, max_examples=5, max_history=3, lr=3e-4))
+    rendered.clear()
+    batch_sizes = []
+    original_loss = recommender.training_loss
+
+    def training_loss(batch):
+        batch_sizes.append(len(batch))
+        assert len(rendered) == sum(batch_sizes) and rendered[-len(batch):] == batch
+        return original_loss(batch)
+
+    monkeypatch.setattr(recommender, "training_loss", training_loss)
+    losses = recommender.fit_next_item_sequences(train, items_df=catalog, seed=opts["seed"],
+                                                 train_group_sizes=opts["train_group_sizes"])
+    assert batch_sizes == [2, 2, 1] * 2 and len(losses) == 2 and all(map(isfinite, losses))
 
 
 def test_lc_rec_four_level_sinkhorn_balances_and_breaks_collisions():

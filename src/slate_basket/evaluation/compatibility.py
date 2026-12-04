@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import copy
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
+from time import perf_counter
 from types import MappingProxyType
 
 import numpy as np
@@ -14,11 +15,31 @@ import torch
 from torch import nn
 
 from slate_basket.calibration.workflow import calibrated_hit_probabilities, fit_fixed_temperature
-from slate_basket.data.amazon_relational import CompatibilityOracle, compare_interfaces
+from slate_basket.data.amazon_relational import CompatibilityOracle, TrainCompatibilityTable, _label_set, compare_interfaces
 from slate_basket.evaluation.inference import holm_bonferroni, paired_user_bootstrap_ci
 from slate_basket.evaluation.metrics import ndcg_at_k
 from slate_basket.models.l3_rerank.coverage_greedy import coverage_greedy_select
 from slate_basket.models.tokenizers.rq_vae import RQKMeansTokenizer
+
+RELATION_DEFINITION = "section_7_4"
+
+
+def classify_next_item_relation(anchor, target, oracle, item_leaf_map, complement_leaves_by_leaf):
+    """Section 7.4 event label, independent of pair compatibility or the candidate pool.
+
+    Leaves disambiguate dual-edge pairs. Raw oracle.relation remains available
+    for diagnostics. Frozen slots should retain their own assigned relation.
+    """
+    source, dest = item_leaf_map.get(anchor), item_leaf_map.get(target)
+    if not source or not dest or anchor == target:
+        return "other"
+    pair = anchor, target
+    if source == dest:
+        return "substitute" if pair in oracle.substitute_edges else "other"
+    if (dest in complement_leaves_by_leaf.get(source, ()) and pair in oracle.complement_edges
+            and oracle.specs_for(anchor) and oracle.specs_for(target)):
+        return "complement"
+    return "other"
 
 
 @dataclass(frozen=True)
@@ -31,25 +52,19 @@ class CompatibilityGrader:
     """Evaluation only. Mixed parents are not treated as negative gold pairs."""
 
     def __init__(self, compatibility_oracle: CompatibilityOracle):
-        self._items = {}
-        self._mixed = set()
-        df = compatibility_oracle.items
-        columns = [c for c in df if c.startswith("spec__")]
-        if not df.item_idx.is_unique or not columns:
-            raise ValueError("Oracle must contain unique items and specification columns")
-        for item, mixed, *labels in df[["item_idx", "mixed_parent", *columns]].itertuples(index=False, name=None):
-            if mixed:
-                self._mixed.add(item)
-            self._items[item] = {col: _label_set(v) for col, v in zip(columns, labels, strict=True)}
-            self._items[item] = {col: v for col, v in self._items[item].items() if v}
+        df = compatibility_oracle.metadata
+        if not df.item_idx.is_unique:
+            raise ValueError("Oracle must contain unique items")
+        self._oracle = compatibility_oracle
+        self._mixed = set(df.loc[df.mixed_parent, "item_idx"])
 
     def grade(self, anchor, candidate):
         if anchor in self._mixed or candidate in self._mixed:
             return PairGrade("unknown", mixed_parent_excluded=True)
-        result = compare_interfaces(self._items.get(anchor, {}), self._items.get(candidate, {}))
+        result = compare_interfaces(self._oracle.specs_for(anchor), self._oracle.specs_for(candidate))
         return PairGrade("unknown" if result is None else "compatible" if result else "incompatible")
 
-    def is_strict_complement(self, anchor, candidate, relation, item_leaf_map):
+    def pair_hard_interface_match(self, anchor, candidate, relation, item_leaf_map):
         """Unambiguous cross-leaf complement with known matching hard interfaces.
 
         Chemistry alone is not an interface. Grades exclude mixed parents and
@@ -58,14 +73,54 @@ class CompatibilityGrader:
         a, b = item_leaf_map.get(anchor), item_leaf_map.get(candidate)
         if relation != "complement" or not a or not b or a == b:
             return False
-        shared = self._items.get(anchor, {}).keys() & self._items.get(candidate, {}).keys()
-        return bool(shared - {"spec__battery_chemistry"}) and self.grade(anchor, candidate).grade == "compatible"
+        return self.grade(anchor, candidate).grade == "compatible"
+
+    # Legacy pair-level API; never use this alias for the leaf strictness split.
+    is_strict_complement = pair_hard_interface_match
 
 
-def _label_set(value):
-    if isinstance(value, str):
-        return frozenset([value]) if value else frozenset()
-    return frozenset(value) if isinstance(value, (list, tuple, set, frozenset)) else frozenset()
+@dataclass(frozen=True)
+class LeafStrictnessFit:
+    threshold: float | None
+    strictness_by_leaf: Mapping[str, float]
+    known_pairs_by_leaf: Mapping[str, int]
+
+
+def fit_leaf_strictness_threshold(train_compat_table, item_leaf_map, complement_leaves_by_leaf):
+    """Fit 1−pi_k over gradable train-item pairs in mapped cross-leaf slots.
+
+    Every eligible anchor/candidate item pair has equal weight within the
+    target leaf. Unknown pairs are excluded. The median weights each estimable
+    target leaf once. Group identical interface signatures to avoid repeated
+    comparisons without sampling or using any held-out or oracle attributes.
+    """
+    if not isinstance(train_compat_table, TrainCompatibilityTable):
+        raise TypeError("Leaf strictness requires a train-text compatibility table")
+    signatures = defaultdict(Counter)
+    for item, attrs in train_compat_table.item_attributes.items():
+        if attrs and (leaf := item_leaf_map.get(item)):
+            signatures[leaf][tuple(sorted(attrs.items()))] += 1
+    known, incompatible = Counter(), Counter()
+    for source, targets in complement_leaves_by_leaf.items():
+        for target in set(targets) - {source, None, ""}:
+            for a, n_a in signatures.get(source, {}).items():
+                a = dict(a)
+                for b, n_b in signatures.get(target, {}).items():
+                    match = compare_interfaces(a, dict(b))
+                    if match is not None:
+                        known[target] += n_a * n_b
+                        incompatible[target] += n_a * n_b * (not match)
+    by_leaf = {leaf: incompatible[leaf] / count for leaf, count in known.items()}
+    threshold = float(np.median(list(by_leaf.values()))) if by_leaf else None
+    return LeafStrictnessFit(threshold, MappingProxyType(by_leaf), MappingProxyType(dict(known)))
+
+
+def strict_complement_leaf(relation, target_leaf, fit: LeafStrictnessFit):
+    """Apply the frozen median split. None means a complement leaf was not estimable."""
+    if relation != "complement":
+        return False
+    strictness = fit.strictness_by_leaf.get(target_leaf)
+    return None if strictness is None or fit.threshold is None else strictness >= fit.threshold
 
 
 def grade_gold_pair(compatibility_oracle, anchor_item, candidate_item) -> PairGrade:
@@ -201,6 +256,7 @@ class BridgeArm:
     slate: tuple[int, ...]
     candidate_scores: Mapping[int, float]
     hit_probs: Mapping[int, float]
+    latency_ms: float
 
 
 def evaluate_r6a_cg_grid(anchor_item, candidate_pool, raw_scores, calibration: BridgeCalibration,
@@ -227,19 +283,24 @@ def evaluate_r6a_cg_grid(anchor_item, candidate_pool, raw_scores, calibration: B
     probs = calibration.probabilities(raw) if pool else np.empty(0)
     if probs.shape != raw.shape or not np.isfinite(probs).all() or ((probs < 0) | (probs > 1)).any():
         raise ValueError("Invalid frozen calibration probabilities")
-    masked = r6a_excluded_items(anchor_item, pool, item_leaf_map, complement_leaves_by_leaf, train_compat_table)
-    category_ids = {}
-    cats = [category_ids.setdefault(item_leaf_map.get(i), len(category_ids)) for i in pool]
     arms = {}
-    for r6a, names in ((False, ("Top-K", "CG-only")), (True, ("R6a-only", "R6a+CG"))):
-        idx = [p for p, i in enumerate(pool) if not r6a or i not in masked]
+    for name, r6a, cg in (("Top-K", False, False), ("CG-only", False, True),
+                          ("R6a-only", True, False), ("R6a+CG", True, True)):
+        start = perf_counter()
+        masked = (r6a_excluded_items(anchor_item, pool, item_leaf_map, complement_leaves_by_leaf, train_compat_table)
+                  if r6a else ())
+        idx = [j for j, item in enumerate(pool) if item not in masked]
+        if cg:
+            category_ids = {}
+            cats = [category_ids.setdefault(item_leaf_map.get(pool[j]), len(category_ids)) for j in idx]
+            slate = tuple(coverage_greedy_select(np.asarray([pool[j] for j in idx], dtype=np.int64),
+                                                 probs[idx], np.asarray(cats), k=k))
+        else:
+            slate = tuple(pool[j] for j in sorted(idx, key=lambda j: -raw[j])[:k])
+        latency_ms = (perf_counter() - start) * 1000
         shared_scores = MappingProxyType({pool[j]: float(raw[j]) for j in idx})
         shared_probs = MappingProxyType({pool[j]: float(probs[j]) for j in idx})
-        top = tuple(pool[j] for j in sorted(idx, key=lambda j: -raw[j])[:k])
-        cg = tuple(coverage_greedy_select(np.asarray([pool[j] for j in idx], dtype=np.int64),
-                                          probs[idx], np.asarray([cats[j] for j in idx]), k=k))
-        arms[names[0]] = BridgeArm(top, shared_scores, shared_probs)
-        arms[names[1]] = BridgeArm(cg, shared_scores, shared_probs)
+        arms[name] = BridgeArm(slate, shared_scores, shared_probs, latency_ms)
     return arms
 
 
@@ -303,7 +364,7 @@ def relation_difference_in_differences(contrasts, *, n_resamples=2000, seed=2026
 
 
 def report_h1a_native(rows, *, atomic_ref="sasrec_next", n_resamples=2000):
-    """Summarize native Top-K only. Strict complements are a nested sensitivity group."""
+    """Summarize native Top-K. Leaf strictness and pair matching are independent strata."""
     by_model = defaultdict(dict)
     for row in rows:
         if row["pool"] != "native_next_item" or row["arm"] != "Top-K":
@@ -316,28 +377,36 @@ def report_h1a_native(rows, *, atomic_ref="sasrec_next", n_resamples=2000):
     atomic = by_model.get(atomic_ref)
     if not atomic:
         raise ValueError("H1a requires the frozen atomic reference")
+
+    def in_group(row, group):
+        if group == "pair_hard_interface_match":
+            return row[group]
+        if group in leaf_strata:
+            return row["relation"] == "complement" and row["strict_complement_leaf"] is leaf_strata[group]
+        return row["relation"] == group
+
+    leaf_strata = {"strict_complement_leaf": True, "loose_complement_leaf": False, "unrated_complement_leaf": None}
+    aligned = ("relation", "strict_complement_leaf", "pair_hard_interface_match", "target_in_pool")
     groups, contrasts = [], {}
     for model, by_user in sorted(by_model.items()):
         if by_user.keys() != atomic.keys() or any(
-                any(row[key] != atomic[user][key] for key in ("relation", "strict_complement", "target_in_pool"))
+                any(row[key] != atomic[user][key] for key in aligned)
                 for user, row in by_user.items()):
             raise ValueError("H1a requires aligned, shared-pool per-user evaluation")
-        for group in ("substitute", "complement", "strict_complement", "unknown", "ambiguous"):
-            selected = [r for r in by_user.values() if
-                        (r["strict_complement"] if group == "strict_complement" else r["relation"] == group)]
+        for group in ("substitute", "complement", "other", *leaf_strata, "pair_hard_interface_match"):
+            selected = [r for r in by_user.values() if in_group(r, group)]
             reachable = sum(r["target_in_pool"] for r in selected)
             n = len(selected)
             groups.append({"model": model, "group": group, "n_events": n, "n_users": n,
                            "n_target_in_pool": reachable, "target_in_pool_rate": reachable / n if n else None,
                            "ndcg_at_k": sum(r["ndcg_at_k"] for r in selected) / n if n else None})
         if model != atomic_ref:
-            for comp_group in ("complement", "strict_complement"):
+            for comp_group in ("complement", "strict_complement_leaf"):
                 contrasts[f"{model}/{comp_group}_vs_substitute"] = [
                     {"user_id": user, "model": row["ndcg_at_k"], "atomic_ref": atomic[user]["ndcg_at_k"],
                      "relation": row["relation"]}
                     for user, row in by_user.items()
-                    if row["relation"] == "substitute" or
-                    (row["strict_complement"] if comp_group == "strict_complement" else row["relation"] == "complement")
+                    if row["relation"] == "substitute" or in_group(row, comp_group)
                 ]
     return {"groups": groups, "did_reference": atomic_ref,
             "did_ndcg": relation_difference_in_differences(contrasts, n_resamples=n_resamples)}
@@ -392,7 +461,7 @@ def assess_stage_c_scientific_acceptance(h1a, metrics, *, audit_verified,
     for row in h1a["groups"]:
         support[row["model"]][row["group"]] = row["n_target_in_pool"]
     h1a_estimable = bool(support and contrasts) and all(
-        all(groups.get(key, 0) > 0 for key in ("substitute", "complement", "strict_complement"))
+        all(groups.get(key, 0) > 0 for key in ("substitute", "complement", "strict_complement_leaf"))
         for groups in support.values()
     ) and all(
         row["n_substitute_users"] > 0 and row["n_complement_users"] > 0 and row["did"] is not None

@@ -6,8 +6,9 @@ import itertools
 import json
 import re
 import stat
+from bisect import bisect_left
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from math import fsum, isfinite, log2
@@ -152,7 +153,7 @@ class SlotGrader:
 
         self.compatibility = CompatibilityGrader(oracle)
         self._substitutes = defaultdict(set)
-        for anchor, item in oracle.substitute_edges.difference(oracle.complement_edges):
+        for anchor, item in oracle.substitute_edges:
             self._substitutes[anchor].add(item)
         self._tiers = tiers
 
@@ -259,6 +260,69 @@ def diagnostic_slate_path(directory, seed, variant=None):
     return directory / f"{stem}_slates.jsonl"
 
 
+@dataclass(frozen=True)
+class _WithoutAnchor(Sequence):
+    items: tuple
+    skip: int
+
+    def __len__(self):
+        return len(self.items) - 1
+
+    def __getitem__(self, j):
+        if isinstance(j, slice):
+            return tuple(self[i] for i in range(*j.indices(len(self))))
+        if j < 0:
+            j += len(self)
+        if not 0 <= j < len(self):
+            raise IndexError(j)
+        return self.items[j + (j >= self.skip)]
+
+
+def diagnostic_slot_contexts(events, leaves, pools):
+    """Enumerate all nonempty slots from the anchor and the frozen catalog policy."""
+    for event in events:
+        anchor = event.history[-1]
+        for relation, leaf in pools.slots_by_anchor_leaf.get(leaves[anchor], ()):
+            members = pools.by_leaf[leaf]
+            pool = _WithoutAnchor(members, bisect_left(members, anchor)) if relation == "substitute" else members
+            if pool:
+                yield event, {"anchor": anchor, "candidates": pool, "relation": relation,
+                              "slot_leaf": leaf, "event_id": event.user_id, "pool_id": f"diagnostic:{relation}:{leaf}"}
+
+
+def diagnostic_labels(contexts, oracle, tiers, leaves, accessory):
+    """Post hoc A/B cohort: never infer intent or applicability from test targets."""
+    from slate_basket.evaluation.compatibility import classify_next_item_relation
+
+    grader = SlotGrader(oracle, tiers)
+    for n, (event, slot) in enumerate(contexts):
+        anchor, target, relation = slot["anchor"], event.target_item, slot["relation"]
+        gains = None
+        if (leaves.get(target) == slot["slot_leaf"]
+                and classify_next_item_relation(anchor, target, oracle, leaves, accessory) == relation
+                and (relation != "complement" or grader.compatibility.pair_hard_interface_match(
+                    anchor, target, relation, leaves))):
+            candidate_gains = grader.gains(anchor, relation, slot["candidates"])
+            if target in candidate_gains:
+                gains = sorted(candidate_gains.items())
+        yield {"slot": n, "gains": gains}
+
+
+def read_diagnostic_labels(path):
+    for n, row in enumerate(_jsonl_rows(path)):
+        gains = row["gains"]
+        if (row["slot"] != n or (gains is not None and (not gains
+                or any(type(i) is not int or i < 0 or g not in (1, 2) for i, g in gains)
+                or len(dict(gains)) != len(gains)))):
+            raise ValueError("Invalid stored diagnostic relevance")
+        yield None if gains is None else dict(gains)
+
+
+def _slot_fields(slot):
+    return {"n_candidates": len(slot["candidates"]), **{key: slot[key] for key in (
+        "anchor", "relation", "event_id", "slot_leaf", "pool_id") if key in slot}}
+
+
 def _load_json(text):
     def finite(value):
         result = float(value)
@@ -281,13 +345,17 @@ def _jsonl_rows(path):
             yield _load_json(line)
 
 
-def _persist_and_score(path, rows, score, k):
-    if path is None:
-        with TemporaryDirectory(prefix="stage_d_slates_") as temp:
-            return _persist_and_score(Path(temp) / "slates.jsonl", rows, score, k)
+def write_diagnostic_rows(path, rows):
     with Path(path).open("x", encoding="utf-8") as stream:
         stream.writelines(json.dumps(row, allow_nan=False) + "\n" for row in rows)
-    return score(path, k=k)
+
+
+def _persist_and_score(path, rows, score):
+    if path is None:
+        with TemporaryDirectory(prefix="stage_d_slates_") as temp:
+            return _persist_and_score(Path(temp) / "slates.jsonl", rows, score)
+    write_diagnostic_rows(path, rows)
+    return score(path)
 
 
 def _read_slate_arms(path, arm_key, arms, k):
@@ -304,7 +372,7 @@ def _valid_slate(slate, k):
             and all(type(item) is int and item >= 0 for item in slate) and len(slate) == len(set(slate)))
 
 
-def _comparison_a_slates(scorer, e, e_hat, slots, refitted_scorer, k, seed):
+def comparison_a_slates(scorer, e, e_hat, slots, *, refitted_scorer=None, k=10, seed=13):
     import numpy as np
     import torch
 
@@ -314,46 +382,48 @@ def _comparison_a_slates(scorer, e, e_hat, slots, refitted_scorer, k, seed):
     identity = torch.equal(e, e_hat)
     rng = np.random.default_rng(seed)
     for slot_idx, slot in enumerate(slots):
-        anchor, candidates, relevant = index(slot["anchor"]), list(map(index, slot["candidates"])), set(slot["relevant"])
-        if (not candidates or len(set(candidates)) != len(candidates) or not relevant
+        anchor, candidates = index(slot["anchor"]), list(map(index, slot["candidates"]))
+        if (not candidates or len(set(candidates)) != len(candidates)
                 or min(anchor, *candidates) < 0 or max(anchor, *candidates) >= len(e)):
-            raise ValueError("Each Comparison A slot requires an anchor, distinct candidates and relevance")
+            raise ValueError("Each Comparison A slot requires an anchor and distinct candidates")
         frozen = scorer.compare(e[anchor:anchor + 1], e[candidates], e_hat[anchor:anchor + 1], e_hat[candidates])
-        fit = refitted_scorer.score(e_hat[anchor:anchor + 1], e_hat[candidates])
-        scores = {**{key: frozen[key] for key in ("C", "Q_frz")}, "Q_fit": fit}
-        gains = slot.get("gains", dict.fromkeys(relevant, 1))
-        if not any(gains.values()):
-            raise ValueError("Comparison A slots require positive relevance gain")
-        base = {"slot": slot_idx, **{key: slot[key] for key in ("relation", "event_id") if key in slot}}
+        scores = {key: frozen[key] for key in ("C", "Q_frz")}
+        if refitted_scorer is not None:
+            scores["Q_fit"] = refitted_scorer.score(e_hat[anchor:anchor + 1], e_hat[candidates])
+        base = {"slot": slot_idx, **_slot_fields(slot)}
         for key, values in scores.items():
             if values.numel() != len(candidates) or not torch.isfinite(values).all():
                 raise ValueError("Expected one finite score per slot candidate")
             ranking = sorted(zip(candidates, values.flatten().tolist(), strict=True), key=lambda p: (-p[1], p[0]))
-            gold = ({"gains": [(int(i), float(g)) for i, g in gains.items()], "identity_quantizer": identity,
-                     "max_abs_delta": frozen["max_abs_delta"]} if key == "C" else {})
-            yield {**base, "arm": key, "slate": [i for i, _ in ranking[:k]], **gold}
-        draw = rng.choice(sorted(candidates), size=min(k, len(candidates)), replace=False).tolist()
-        yield {**base, "arm": "R", "slate": draw}
+            comparison = ({"identity_quantizer": identity, "max_abs_delta": frozen["max_abs_delta"]}
+                          if key == "C" else {})
+            yield {**base, "arm": key, "slate": [i for i, _ in ranking[:k]], **comparison}
+        if refitted_scorer is not None:
+            draw = rng.choice(sorted(candidates), size=min(k, len(candidates)), replace=False).tolist()
+            yield {**base, "arm": "R", "slate": draw}
 
 
-def score_stored_comparison_a(path, *, k=10):
+def score_stored_comparison_a(path, *, relevance, k=10):
     """Calculate compression loss solely from persisted ranks and graded labels."""
     rows = []
-    identity = None
-    for arms in _read_slate_arms(path, "arm", _A_ARMS, k):
+    identity = max_delta = None
+    n_predicted = 0
+    for arms, gains in zip(_read_slate_arms(path, "arm", _A_ARMS, k), relevance, strict=True):
+        n_predicted += 1
         continuous = arms[0]
-        gains = dict(continuous["gains"])
-        metrics = {row["arm"]: graded_slot_ndcg_at_k(row["slate"], gains, k) for row in arms}
         identity = continuous["identity_quantizer"]
         if identity and (continuous["max_abs_delta"] != 0 or arms[0]["slate"] != arms[1]["slate"]):
             raise AssertionError("Identity quantization changed a stored score or ranking")
+        max_delta = max(max_delta or 0, continuous["max_abs_delta"])
+        if not gains or not any(gains.values()):
+            continue
+        metrics = {row["arm"]: graded_slot_ndcg_at_k(row["slate"], gains, k) for row in arms}
         loss = metrics["C"] - metrics["Q_frz"]
         headroom = metrics["C"] - metrics["R"]
         rows.append({**{key: continuous[key] for key in ("relation", "event_id") if key in continuous}, **metrics,
                      "absolute_loss": loss, "headroom": headroom,
                      "relative_loss": loss / headroom if headroom >= .05 else None,
                      "max_abs_delta": continuous["max_abs_delta"]})
-    max_delta = max((r["max_abs_delta"] for r in rows), default=None)
     def summarize(subset):
         keys = ("C", "Q_frz", "Q_fit", "R", "absolute_loss", "headroom")
         averages = {key: _finite_mean(r[key] for r in subset) for key in keys}
@@ -365,43 +435,192 @@ def score_stored_comparison_a(path, *, k=10):
 
     by_relation = {r: summarize([row for row in rows if row.get("relation") == r])
                    for r in sorted({row["relation"] for row in rows if "relation" in row})}
-    return {**summarize(rows), "by_relation": by_relation, "identity_quantizer": identity,
+    return {**summarize(rows), "n_predicted_slots": n_predicted, "by_relation": by_relation, "identity_quantizer": identity,
             "max_abs_delta": max_delta, "slots": rows}
 
 
 def evaluate_comparison_a(scorer, e, e_hat, slots, *, refitted_scorer, k=10, slate_path=None, seed=13):
     """Persist C, Q_frz, Q_fit and one seeded uniform without-replacement slate per slot."""
-    rows = _comparison_a_slates(scorer, e, e_hat, slots, refitted_scorer, k, seed)
-    return _persist_and_score(slate_path, rows, score_stored_comparison_a, k)
+    slots = list(slots)
+    rows = comparison_a_slates(scorer, e, e_hat, slots, refitted_scorer=refitted_scorer, k=k, seed=seed)
+    return _persist_and_score(slate_path, rows, lambda path: score_stored_comparison_a(
+        path, k=k, relevance=map(_slot_relevance, slots)))
 
 
-def run_capacity_sweep(features, *, lengths=(2, 3, 4), codebook_sizes=(64, 128, 256, 512, 1024), seed=13):
-    """Compare nested prefixes of one training fit per codebook size."""
+def _slot_relevance(slot):
+    return slot["gains"] if "gains" in slot else dict.fromkeys(slot.get("relevant") or (), 1)
+
+
+CAPACITY_LENGTHS = (2, 3, 4)
+CAPACITY_SIZES = (64, 128, 256, 512, 1024)
+# Match the shared RQ assignment kernel's row blocks; do not lower its precision.
+STAGE_D_RQ_BLOCK_ROWS = 4096
+
+
+def _rq_slices(n_rows, block_rows):
+    block_rows = index(block_rows)
+    if n_rows < 1 or block_rows < 1:
+        raise ValueError("RQ needs nonempty features and a positive row block size")
+    for start in range(0, n_rows, block_rows):
+        yield slice(start, min(start + block_rows, n_rows))
+
+
+def fit_stage_d_rq(features, levels, size, *, seed, train_rows=None, block_rows=STAGE_D_RQ_BLOCK_ROWS):
+    """Keep one float64 train residual; update and reduce it in bounded blocks.
+
+    The sklearn fit still sees all training rows in their original order, with
+    its normal private working copy. No sampled fit or float32 centroid search.
+    """
     import numpy as np
+    from sklearn.cluster import KMeans
+    from threadpoolctl import threadpool_limits
 
     from slate_basket.models.tokenizers.rq_vae import RQKMeansTokenizer
+
+    book = RQKMeansTokenizer(levels, size, seed=seed)
+    features = np.asarray(features)
+    if features.ndim != 2 or not all(features.shape):
+        raise ValueError("RQ-KMeans requires a finite nonempty feature matrix")
+    rows = None if train_rows is None else np.asarray(train_rows, dtype=np.intp)
+    n = len(features) if rows is None else len(rows)
+    if n < size - 1:
+        raise ValueError("Fewer training items than requested learned RQ-KMeans centroids")
+    residual = np.empty((n, features.shape[1]), dtype=np.float64)
+    for part in _rq_slices(n, block_rows):
+        block = residual[part]
+        block[:] = features[part if rows is None else rows[part]]
+        if not np.isfinite(block).all():
+            raise ValueError("RQ-KMeans requires a finite nonempty feature matrix")
+    with threadpool_limits(limits=1):
+        for level in range(levels):
+            km = KMeans(n_clusters=size - 1, n_init=3, random_state=seed + level).fit(residual)
+            centroids = np.vstack([np.zeros(residual.shape[1]), km.cluster_centers_])
+            del km
+
+            def updated_errors():
+                for part in _rq_slices(n, block_rows):
+                    block = residual[part]
+                    block[:] = book._step(block, centroids)[1]
+                    yield float(np.square(block).sum())
+
+            book.codebooks_.append(centroids)
+            book.training_mse_.append(fsum(updated_errors()) / residual.size)
+    return book
+
+
+def stage_d_rq_sids(book, features, depth, *, block_rows=STAGE_D_RQ_BLOCK_ROWS):
+    """Emit integer SID tuples without materializing a full reconstruction."""
+    sids = {}
+    for part in _rq_slices(len(features), block_rows):
+        codes, _ = book.transform(features[part], n_levels=depth)
+        sids.update((i, tuple(path)) for i, path in enumerate(codes.tolist(), part.start))
+    return sids
+
+
+def stage_d_rq_reconstruct(book, features, depth, *, device="cpu", block_rows=STAGE_D_RQ_BLOCK_ROWS):
+    """Use the shared float64 transform per block; only retain float32 on the scoring device."""
+    import torch
+
+    reconstructed = torch.empty(features.shape, dtype=torch.float32, device=device)
+    for part in _rq_slices(len(features), block_rows):
+        restored = book.reconstruct(features[part], n_levels=depth)
+        reconstructed[part].copy_(torch.from_numpy(restored))
+    return reconstructed
+
+
+def stage_d_capacity_sizes(synthetic):
+    return (2, 4) if synthetic else CAPACITY_SIZES
+
+
+def capacity_slate_path(directory, seed, length, size):
+    return diagnostic_slate_path(directory, seed, f"capacity_L{length}_K{size}")
+
+
+def run_capacity_sweep(features, *, lengths=CAPACITY_LENGTHS, codebook_sizes=CAPACITY_SIZES, seed=13,
+                       scorer=None, slots=None, catalog_features=None, k=10, slate_directory=None, relevance=None,
+                       train_rows=None, continuous_features=None, block_rows=STAGE_D_RQ_BLOCK_ROWS):
+    """Fit once per K. With no slate directory, score using slot labels after writing all ranks.
+
+    Supplying a directory without explicit relevance is prediction-only even for labeled slots.
+    """
+    import numpy as np
 
     lengths = tuple(sorted(set(map(index, lengths))))
     sizes = tuple(sorted(set(map(index, codebook_sizes))))
     if not lengths or not sizes or not set(lengths) <= {2, 3, 4}:
         raise ValueError("Expected a nonempty L grid within {2, 3, 4} and a nonempty K grid")
+    ranking = scorer is not None
+    if ranking != (slots is not None) or (not ranking and any(
+            value is not None for value in (slate_directory, relevance, continuous_features))):
+        raise ValueError("Capacity ranking requires both a scorer and slots")
+    if ranking and slate_directory is None:
+        slots = list(slots)
+        with TemporaryDirectory(prefix="stage_d_capacity_") as temp:
+            return run_capacity_sweep(features, lengths=lengths, codebook_sizes=sizes, seed=seed, scorer=scorer,
+                                      slots=slots, catalog_features=catalog_features, k=k,
+                                      slate_directory=Path(temp),
+                                      relevance=map(_slot_relevance, slots) if relevance is None else relevance,
+                                      train_rows=train_rows, continuous_features=continuous_features, block_rows=block_rows)
+    if ranking:
+        import torch
+
+        slots = list(slots)
+        catalog_features = features if catalog_features is None else catalog_features
+        device = next(scorer.anchor_tower.parameters(), torch.empty(0)).device
+        catalog_features = np.asarray(catalog_features)
+        continuous = torch.as_tensor(catalog_features if continuous_features is None else continuous_features,
+                                     dtype=torch.float32, device=device)
+        if continuous.shape != catalog_features.shape:
+            raise ValueError("Continuous scoring tensor must align with the RQ catalog")
     records = []
     for size in sizes:
-        curve = RQKMeansTokenizer(max(lengths), size, seed=seed).fit(features).training_mse_
+        book = fit_stage_d_rq(features, max(lengths), size, seed=seed, train_rows=train_rows, block_rows=block_rows)
+        curve = book.training_mse_
         if not np.isfinite(curve).all() or any(b > a for a, b in itertools.pairwise(curve)):
             raise AssertionError("A nested RQ level increased training MSE")
-        records.extend({"L": length, "K": size, "training_mse": curve[length - 1]} for length in lengths)
+        for length in lengths:
+            records.append({"L": length, "K": size, "training_mse": curve[length - 1]})
+            if ranking:
+                reconstructed = stage_d_rq_reconstruct(book, catalog_features, length, device=device, block_rows=block_rows)
+                write_diagnostic_rows(capacity_slate_path(slate_directory, seed, length, size),
+                                      comparison_a_slates(scorer, continuous, reconstructed, slots, k=k))
+                del reconstructed
+    if relevance is not None:
+        labels = list(relevance)
+        score_stored_capacity_sweep(records, slate_directory, seed, lambda: iter(labels), k=k)
     return records
 
 
-def _comparison_b_slates(backbone, requests, buckets, beam_width, k, relevance):
+def score_stored_capacity_sweep(records, directory, seed, relevance, *, k=10):
+    """Add endpoint compression estimates from the saved ranks and separately read labels."""
+    for row in records:
+        path = capacity_slate_path(directory, seed, row["L"], row["K"])
+        groups = {relation: [] for relation in RELATION_ENDPOINTS}
+        for arms, gains in zip(_read_slate_arms(path, "arm", _A_ARMS[:2], k), relevance(), strict=True):
+            if gains and any(gains.values()):
+                groups[arms[0]["relation"]].append(tuple(graded_slot_ndcg_at_k(a["slate"], gains, k) for a in arms))
+        row["compression_by_relation"] = {relation: {
+            "n_slots": len(values), "C": _finite_mean(c for c, _ in values),
+            "Q_frz": _finite_mean(q for _, q in values), "C_minus_Q_frz": _finite_mean(c - q for c, q in values),
+        } for relation, values in groups.items()}
+
+
+def comparison_b_slates(backbone, requests, buckets, *, beam_width=20, k=10, slots=None):
     import torch
 
-    requests = list(requests)
-    relevance = [None] * len(requests) if relevance is None else list(relevance)
-    if len(requests) != len(relevance) or not requests or min(k, beam_width) < 1:
+    if min(k, beam_width) < 1:
         raise ValueError("Expected nonempty aligned Comparison B requests and positive budgets")
-    for slot_idx, (req, targets) in enumerate(zip(requests, relevance, strict=True)):
+    pairs = ((req, None) for req in requests) if slots is None else zip(requests, slots, strict=True)
+    slot_idx = None
+    for slot_idx, (req, slot) in enumerate(pairs):
+        fields = {"event_id": req.order_id, "anchor": req.history_items[-1], "pool_id": req.pool_id,
+                  "n_candidates": len(req.candidate_pool)}
+        if slot is not None:
+            expected = _slot_fields(slot)
+            if (any(expected.get(key) != value for key, value in fields.items())
+                    or not all(a == b for a, b in zip(req.candidate_pool, slot["candidates"], strict=True))):
+                raise ValueError("Comparison B request does not match its frozen slot")
+            fields = expected
         for label, width in zip(_B_ARMS, (None, beam_width, 5 * beam_width), strict=True):
             calls = [0]
 
@@ -420,57 +639,81 @@ def _comparison_b_slates(backbone, requests, buckets, beam_width, k, relevance):
             finally:
                 for handle in handles:
                     handle.remove()
-            gold = {}
-            if width is None:
-                gains = targets if isinstance(targets, Mapping) else dict.fromkeys(() if targets is None else targets, 1)
-                gold["gains"] = None if targets is None else [(int(i), float(g)) for i, g in gains.items()]
-                gold["binary_relevance"] = targets is not None and not isinstance(targets, Mapping)
-            yield {"slot": slot_idx, "event_id": req.order_id, "decoder": label, "beam_width": width,
+            yield {"slot": slot_idx, **fields, "decoder": label, "beam_width": width,
                    "slate": [i for i, _ in scores], "scores": scores,
-                   "forward_passes": calls[0], "latency_ms": latency, **gold}
+                   "forward_passes": calls[0], "latency_ms": latency}
+    if slot_idx is None:
+        raise ValueError("Expected nonempty Comparison B requests")
 
 
-def score_stored_comparison_b(path, *, k=10):
+def score_stored_comparison_b(path, *, k=10, relevance=None):
     """Calculate search loss and missed-exact rate from the stored rankings only."""
     import numpy as np
 
     from slate_basket.evaluation.metrics import ndcg_at_k
 
     rows = []
-    for arms in _read_slate_arms(path, "decoder", _B_ARMS, k):
+    eligible_slots = 0
+    stored = _read_slate_arms(path, "decoder", _B_ARMS, k)
+    pairs = ((arms, None) for arms in stored) if relevance is None else zip(stored, relevance, strict=True)
+    for arms, gains in pairs:
         exact = arms[0]
-        gains = None if exact["gains"] is None else dict(exact["gains"])
+        eligible = relevance is None or bool(gains)
+        eligible_slots += int(eligible)
         exact_items = set(exact["slate"])
         exact_ndcg = None
         for row in arms:
             items = row["slate"]
             if [i for i, _ in row["scores"]] != items:
                 raise ValueError("Comparison B stored scores and ranks disagree")
-            ndcg = None if gains is None else (
-                ndcg_at_k(items, set(gains), k) if exact["binary_relevance"] else graded_slot_ndcg_at_k(items, gains, k))
+            ndcg = (None if not gains else graded_slot_ndcg_at_k(items, gains, k) if isinstance(gains, Mapping)
+                    else ndcg_at_k(items, set(gains), k))
             if row["decoder"] == "G_exact":
                 exact_ndcg = ndcg
-            rows.append({**{key: value for key, value in row.items() if key not in {"gains", "binary_relevance"}},
-                         "ndcg_at_k": ndcg, "search_loss": exact_ndcg - ndcg if ndcg is not None else None,
+            rows.append({**row, "evaluation_eligible": eligible, "ndcg_at_k": ndcg,
+                         "search_loss": exact_ndcg - ndcg if ndcg is not None else None,
                          "missed_exact_top_k_rate": len(exact_items.difference(items)) / len(exact_items)
                          if exact_items else None})
     summary = {}
     for label in _B_ARMS:
-        selected = [row for row in rows if row["decoder"] == label]
+        selected = [row for row in rows if row["decoder"] == label and row["evaluation_eligible"]]
         lat = [row["latency_ms"] for row in selected]
-        summary[label] = {"latency_p50_ms": float(np.quantile(lat, .50)),
-                          "latency_p95_ms": float(np.quantile(lat, .95)),
+        summary[label] = {"latency_p50_ms": float(np.quantile(lat, .50)) if lat else None,
+                          "latency_p95_ms": float(np.quantile(lat, .95)) if lat else None,
                           "forward_passes": sum(row["forward_passes"] for row in selected),
                           **{key: _finite_mean(row[key] for row in selected)
                              for key in ("ndcg_at_k", "search_loss", "missed_exact_top_k_rate")}}
     return {"length_penalty": 0.0, "repetition_penalty": 1.0, "includes_eos": True,
+            "n_predicted_slots": len(rows) // len(_B_ARMS), "n_slots": eligible_slots,
             "rows": rows, "summary": summary}
 
 
 def evaluate_comparison_b(backbone, requests, buckets, *, beam_width=20, k=10, relevance=None, slate_path=None):
     """Persist exact, beam and wide-beam slates before scoring."""
-    rows = _comparison_b_slates(backbone, requests, buckets, beam_width, k, relevance)
-    return _persist_and_score(slate_path, rows, score_stored_comparison_b, k)
+    rows = comparison_b_slates(backbone, requests, buckets, beam_width=beam_width, k=k)
+    return _persist_and_score(slate_path, rows, lambda path: score_stored_comparison_b(path, k=k, relevance=relevance))
+
+
+DIAGNOSTIC_LABELS = "diagnostic_labels.jsonl"
+
+
+def finish_ladder_diagnostics(args, stage, diagnostics, contexts, oracle, tiers, leaves, accessory):
+    """Run only after Stage D has persisted every prediction, across all seeds and variants."""
+    labels_path = stage / DIAGNOSTIC_LABELS
+    write_diagnostic_rows(labels_path, diagnostic_labels(contexts, oracle, tiers, leaves, accessory))
+
+    def relevance():
+        return read_diagnostic_labels(labels_path)
+
+    for trial in args.seeds:
+        a = {}
+        for variant in COMPARISON_A_VARIANTS:
+            result = score_stored_comparison_a(diagnostic_slate_path(stage, trial, variant), relevance=relevance(), k=args.k)
+            a[variant] = {key: value for key, value in result.items() if variant != "identity" or key != "slots"}
+        diagnostics["comparison_a"][trial] = a
+        diagnostics["comparison_b"][trial] = score_stored_comparison_b(
+            diagnostic_slate_path(stage, trial), relevance=relevance(), k=args.k)
+        score_stored_capacity_sweep(diagnostics["capacity_sweep"][trial], stage, trial, relevance, k=args.k)
 
 
 def _finite_mean(values):
@@ -666,34 +909,16 @@ def compute_pie_at_k(anchor, ranked_items, compatibility, prices, *, k=10):
             "missing_price_rate": missing_price / count if count else None}
 
 
-def observable_spec_items(oracle):
-    """Independent structured-spec coverage, not text-derived compatibility."""
-    from slate_basket.evaluation.compatibility import _label_set
-
-    cols = [col for col in oracle.items if col.startswith("spec__")]
-    return {item for item, *specs in oracle.items[["item_idx", *cols]].itertuples(index=False, name=None)
-            if any(_label_set(value) for value in specs)}
-
-
-def classify_next_item_relation(anchor, target, oracle, leaves, accessory, observed, compatibility):
-    """Section 7.4 endpoint plus its stricter compatible-hard-interface subset."""
-    source, dest = leaves.get(anchor), leaves.get(target)
-    edge = oracle.relation(anchor, target)
-    if source and source == dest and edge == "substitute":
-        return "substitute", False
-    if (source and dest and dest != source and edge == "complement" and dest in accessory.get(source, ())
-            and anchor in observed and target in observed):
-        return "complement", compatibility.is_strict_complement(anchor, target, edge, leaves)
-    return "other", False
-
-
 def score_stage_d_slates(stored_rows, events, oracle, leaves, prices, parents, accessory, coverage_source, *,
-                         k, pools=None, tiers=None, canonical_parents=None):
+                         k, pools=None, tiers=None, canonical_parents=None, leaf_strictness=None):
     """Only stored lists are scored. Native binary NDCG is not a slot endpoint."""
-    from slate_basket.evaluation.compatibility import score_stored_compatibility_slate
+    from slate_basket.evaluation.compatibility import (
+        classify_next_item_relation,
+        score_stored_compatibility_slate,
+        strict_complement_leaf,
+    )
 
     grader = SlotGrader(oracle, {} if tiers is None else tiers)
-    observed = observable_spec_items(oracle)
     by_event = {e.user_id: e for e in events}
     metrics, seen = [], set()
     exposures = defaultdict(list)
@@ -717,10 +942,13 @@ def score_stage_d_slates(stored_rows, events, oracle, leaves, prices, parents, a
                                                  accessory, k, coverage_source=coverage_source)
         section = fields.get("section", "native_next_item" if pools is None else "slot")
         canonical = canonical_parents.get(anchor) if canonical_parents is not None else None
-        strict_complement = False
+        pair_match = strict_leaf = None
         if section == "native_next_item" and leaf is None:
-            relation, strict_complement = classify_next_item_relation(
-                anchor, event.target_item, oracle, leaves, accessory, observed, compat)
+            target = event.target_item
+            relation = classify_next_item_relation(anchor, target, oracle, leaves, accessory)
+            pair_match = compat.pair_hard_interface_match(anchor, target, relation, leaves)
+            strict_leaf = (strict_complement_leaf(relation, leaves.get(target), leaf_strictness)
+                           if leaf_strictness is not None else False if relation != "complement" else None)
             values["n_positive_gain_candidates"] = None
         elif section == "slot" and pools is not None:
             if not isinstance(canonical, str) or not canonical.strip():
@@ -736,7 +964,8 @@ def score_stage_d_slates(stored_rows, events, oracle, leaves, prices, parents, a
             raise ValueError("Stored slate has an invalid slot/native section")
         price = compute_pie_at_k(anchor, slate, compat.grade, prices, k=k)
         metrics.append({**fields, "section": section, "slot_leaf": leaf, "parent_asin": parents[anchor],
-                        "oracle_parent_asin": canonical, "relation": relation, "strict_complement": strict_complement,
+                        "oracle_parent_asin": canonical, "relation": relation,
+                        "pair_hard_interface_match": pair_match, "strict_complement_leaf": strict_leaf,
                         **values, **price})
         if section == "slot" and relation == "complement" and fields["arm"] == "R0":
             for item in slate:
@@ -756,8 +985,11 @@ def summarize_stage_d_metrics(metrics):
         groups[(*prefix, row["relation"], None)].append(row)
         if row["section"] == "native_next_item":
             groups[(*prefix, "overall", None)].append(row)
-            if row.get("strict_complement"):
-                groups[(*prefix, "strict_complement", None)].append(row)
+            if row["relation"] == "complement":
+                strata = {True: "strict_complement_leaf", False: "loose_complement_leaf", None: "unrated_complement_leaf"}
+                groups[(*prefix, strata[row["strict_complement_leaf"]], None)].append(row)
+                if row["pair_hard_interface_match"]:
+                    groups[(*prefix, "pair_hard_interface_match", None)].append(row)
         elif row["relation"] == "complement":
             groups[(*prefix, "complement", row["slot_leaf"])].append(row)
     result = []
@@ -829,6 +1061,7 @@ def parse_stage_d_args(argv, description):
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--seeds", nargs="+", type=int, help="model seeds; --seed separately binds the audit and splits")
     for name, default in (("seed", 13), ("threads", 1), ("batch-size", 128), ("pool-size", 200), ("k", 10),
+                          ("lc-rec-epochs", 3), ("lc-rec-batch-size", 4), ("lc-rec-max-examples", None),
                           ("epochs", None), ("beam-width", None), ("codebook-size", None)):
         parser.add_argument(f"--{name}", type=int, default=default)
     parser.set_defaults(accessory_leaves=None, min_train_cooc_count=None)
@@ -840,8 +1073,11 @@ def parse_stage_d_args(argv, description):
                               [args.seed, args.seed + 1, args.seed + 2])
     if (args.seed < 0 or min(args.seeds) < 0 or len(set(args.seeds)) != len(args.seeds)
             or min(args.epochs, args.codebook_size - 1, args.beam_width, args.threads,
-                   args.batch_size, args.pool_size, args.k) < 1):
+                   args.batch_size, args.pool_size, args.k, args.lc_rec_epochs, args.lc_rec_batch_size) < 1
+            or (args.lc_rec_max_examples is not None and args.lc_rec_max_examples < 1)):
         parser.error("Invalid seeds, training or decoding budget")
+    if args.mode == "cross_model" and args.epochs < 2:
+        parser.error("cross_model requires --epochs >= 2 for ETEGRec index/fit phases")
     if args.allow_synthetic_unverified and (not args.synthetic or args.audit_receipt or args.device != "cpu"):
         parser.error("--allow-synthetic-unverified requires synthetic CPU mode without an explicit audit receipt")
     if args.synthetic and args.device != "cpu":
@@ -851,13 +1087,22 @@ def parse_stage_d_args(argv, description):
     return parser, args
 
 
+def lc_rec_training_budget(args):
+    if not args.lc_rec_weights:
+        return None
+    return {"epochs": args.lc_rec_epochs, "batch_size": args.lc_rec_batch_size, "lr": 2e-4,
+            "max_examples": args.lc_rec_max_examples}
+
+
 def normalized_stage_d_arguments(args):
     return {key: str(value.resolve()) if isinstance(value, Path) else value
             for key, value in vars(args).items() if key not in {"output_dir", "overwrite"}}
 
 
+_STAGE_D_COMPAT_RULE_SOURCE = "train_text_interface"  # Expected by the stdlib-only receipt verifier.
 _STAGE_D_CSV = {
-    "metrics.csv": {"seed", "event_id", "model", "arm", "section", "ndcg_at_k", "oracle_parent_asin"},
+    "metrics.csv": {"seed", "event_id", "model", "arm", "section", "ndcg_at_k", "oracle_parent_asin",
+                    "pair_hard_interface_match", "strict_complement_leaf"},
     "native_next_item_summary.csv": {"seed", "model", "arm", "section", "relation", "n_events", "ndcg_at_k"},
     "pie_contrasts.csv": {"seed", "model", "arm", "reference", "section", "n_common_observable_events"},
 }
@@ -891,17 +1136,24 @@ def inspect_stage_d_artifacts(directory, args, n_slates):
     diagnostic_files = {}
     if args.mode == "ladder":
         for seed in args.seeds:
-            diagnostic_files.update({diagnostic_slate_path(directory, seed, variant).name: (seed, variant)
+            diagnostic_files.update({diagnostic_slate_path(directory, seed, variant).name: (seed, variant, _A_ARMS)
                                      for variant in COMPARISON_A_VARIANTS})
-            diagnostic_files[diagnostic_slate_path(directory, seed).name] = (seed, None)
-    json_schema = {"diagnostics.json": {"comparison_a", "comparison_b", "comparison_c", "salience"}
-                   if args.mode == "ladder" else {"cross_model"}}
+            diagnostic_files[diagnostic_slate_path(directory, seed).name] = (seed, None, _B_ARMS)
+            for length, size in itertools.product(CAPACITY_LENGTHS, stage_d_capacity_sizes(args.synthetic)):
+                path = capacity_slate_path(directory, seed, length, size)
+                diagnostic_files[path.name] = (seed, (length, size), _A_ARMS[:2])
+    report_sections = ({"comparison_a", "comparison_b", "comparison_c", "salience", "capacity_sweep"}
+                       if args.mode == "ladder" else {"cross_model"})
+    json_schema = {"diagnostics.json": report_sections | {"compat_rule_source", "leaf_strictness"}}
     if args.mode == "ladder":
         json_schema["slot_pools.json"] = {"by_leaf", "slots_by_anchor_leaf", "native_next_item"}
     expected = {"slates.jsonl", *csv_schema, *json_schema, *diagnostic_files}
+    if args.mode == "ladder":
+        expected.add(DIAGNOSTIC_LABELS)
     if {p.name for p in directory.iterdir()} != expected:
         raise ValueError("Stage D receipt has missing or unexpected mode-specific artifacts")
-    counts, objects = {}, {}
+    counts, objects, slot_catalog = {}, {}, None
+    n_eligible = None
     for name in sorted(expected):
         path = directory / name
         if not stat.S_ISREG(path.lstat().st_mode):
@@ -922,15 +1174,30 @@ def inspect_stage_d_artifacts(directory, args, n_slates):
                 obj = _load_json(path.read_text(encoding="utf-8"))
                 if not isinstance(obj, dict) or any(not obj.get(key) for key in json_schema[name]):
                     raise ValueError("missing or empty JSON sections")
+                if name == "diagnostics.json" and obj["compat_rule_source"] != _STAGE_D_COMPAT_RULE_SOURCE:
+                    raise ValueError("invalid compatibility-rule provenance")
                 if name == "diagnostics.json" and args.mode == "cross_model" and not isinstance(obj["cross_model"], dict):
                     raise ValueError("invalid cross-model diagnostics")
                 objects[name] = obj
                 count = len(obj)
             elif name in diagnostic_files:
-                _, variant = diagnostic_files[name]
-                arms = _A_ARMS if variant is not None else _B_ARMS
-                count = sum(len(rows) for rows in _read_slate_arms(
-                    path, "arm" if variant is not None else "decoder", arms, args.k))
+                _, variant, arms = diagnostic_files[name]
+                fields = ("event_id", "anchor", "relation", "slot_leaf", "pool_id", "n_candidates")
+                current = []
+                for rows in _read_slate_arms(path, "arm" if variant is not None else "decoder", arms, args.k):
+                    slot = tuple(rows[0][key] for key in fields)
+                    if (slot[-1] <= 0 or any(tuple(row[key] for key in fields) != slot for row in rows)
+                            or any("gains" in row for row in rows)):
+                        raise ValueError("Invalid prediction-only diagnostic slot metadata")
+                    current.append(slot)
+                    count += len(rows)
+                if slot_catalog is not None and current != slot_catalog:
+                    raise ValueError("Diagnostic variants disagree on frozen slots")
+                slot_catalog = current
+            elif name == DIAGNOSTIC_LABELS:
+                n_eligible = 0
+                for count, gain in enumerate(read_diagnostic_labels(path), 1):
+                    n_eligible += gain is not None
             else:
                 for count, row in enumerate(_jsonl_rows(path), 1):
                     if (not isinstance(row, dict) or row.get("seed") not in args.seeds
@@ -948,12 +1215,23 @@ def inspect_stage_d_artifacts(directory, args, n_slates):
     diag = objects["diagnostics.json"]
     if args.mode == "ladder":
         try:
-            for name, (seed, variant) in diagnostic_files.items():
+            n_slots = len(slot_catalog)
+            if counts[Path(DIAGNOSTIC_LABELS).stem] != n_slots:
+                raise ValueError("Stage D diagnostic labels and slots must align")
+            for name, (seed, variant, arms) in diagnostic_files.items():
                 if variant is None:
-                    n = len(diag["comparison_b"][str(seed)]["rows"])
+                    report = diag["comparison_b"][str(seed)]
+                    if len(report["rows"]) != n_slots * len(arms):
+                        raise ValueError("Stage D Comparison B row count mismatch")
+                elif isinstance(variant, tuple):
+                    row, = [r for r in diag["capacity_sweep"][str(seed)] if (r["L"], r["K"]) == variant]
+                    if (set(row["compression_by_relation"]) != set(RELATION_ENDPOINTS)
+                            or sum(r["n_slots"] for r in row["compression_by_relation"].values()) != n_eligible):
+                        raise ValueError("Stage D capacity sweep endpoint count mismatch")
+                    continue
                 else:
-                    n = diag["comparison_a"][str(seed)][variant]["n_slots"] * len(_A_ARMS)
-                if counts[Path(name).stem] != n:
+                    report = diag["comparison_a"][str(seed)][variant]
+                if report["n_predicted_slots"] != n_slots or report["n_slots"] != n_eligible:
                     raise ValueError(f"Stage D diagnostic slate count mismatch: {name}")
             if counts["deployment_contrasts"] != len(diag["comparison_c"]) or len(diag["comparison_c"]) != (
                     len(RELATION_ENDPOINTS) * len(DEPLOYMENT_PAIRS)):
@@ -974,8 +1252,11 @@ def verify_stage_d_receipt(receipt, args, *, dataset, protocol, job_id):
             receipt.get("exploratory_only") is False and receipt.get("stage_d_gate_verified") is True
             and isinstance(acceptance, dict) and acceptance.get("passed") is True and acceptance.get("status") == "passed"):
         raise ValueError("Formal Stage D receipt lacks verified scientific acceptance")
+    if receipt.get("compat_rule_source") != _STAGE_D_COMPAT_RULE_SOURCE:
+        raise ValueError("Stage D receipt has invalid compatibility-rule provenance")
     config = receipt.get("run_config")
-    if not isinstance(config, dict) or config.get("arguments") != normalized_stage_d_arguments(args):
+    if (not isinstance(config, dict) or config.get("arguments") != normalized_stage_d_arguments(args)
+            or config.get("lc_rec_training") != lc_rec_training_budget(args)):
         raise ValueError("Stage D receipt run configuration does not match invocation")
     directory = args.output_dir / generation
     counts = inspect_stage_d_artifacts(directory, args, receipt.get("n_slates"))

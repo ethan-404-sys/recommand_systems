@@ -30,7 +30,7 @@ from slate_basket.evaluation.ladder_diagnostics import (
 
 # Reuse the frozen Stage C receipt, physical compartment and chronology checks.
 C = import_module("27_stage_c_amazon_relational")
-PROTOCOL = "stage_d_genrec_and_ladder/v3"
+PROTOCOL = "stage_d_genrec_and_ladder/v5"
 
 
 def _verify_receipt_cli(argv):
@@ -56,6 +56,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from slate_basket.data.amazon_relational import (
+    TRAIN_COMPAT_RULE_SOURCE,
     AmazonModelData,
     AmazonRelationalData,
     CompatibilityOracle,
@@ -67,27 +68,36 @@ from slate_basket.data.amazon_relational import (
     train_group_ends,
 )
 from slate_basket.evaluation.compatibility import (
+    RELATION_DEFINITION,
     FrozenDualTowerScorer,
+    fit_leaf_strictness_threshold,
     freeze_stage_c_pools,
     r6a_excluded_items,
 )
 from slate_basket.evaluation.ladder_diagnostics import (
     DEPLOYMENT_PAIRS,
-    SlotGrader,
+    comparison_a_slates,
+    comparison_b_slates,
     compute_return_proxy_correlation,
     diagnostic_slate_path,
-    evaluate_comparison_a,
-    evaluate_comparison_b,
+    diagnostic_slot_contexts,
     evaluate_ladder_deployment_contrasts,
     expand_r0_collision_buckets,
+    finish_ladder_diagnostics,
     fit_price_tiers,
+    fit_stage_d_rq,
     freeze_ladder_slot_pools,
+    lc_rec_training_budget,
     paired_pie_contrasts,
     rank_candidate_buckets,
     run_capacity_sweep,
     score_stage_d_slates,
     split_reference_parents_70_10_20,
+    stage_d_capacity_sizes,
+    stage_d_rq_reconstruct,
+    stage_d_rq_sids,
     summarize_stage_d_metrics,
+    write_diagnostic_rows,
 )
 from slate_basket.models.l1_independent.hstu import HSTUConfig, HSTUNextItemRecommender
 from slate_basket.models.l4_generative.diger import DIGERRecommender
@@ -107,7 +117,7 @@ from slate_basket.models.tokenizers.attr_sid import (
     primary_attribute,
     project_train_attribute_vocabulary,
 )
-from slate_basket.models.tokenizers.rq_vae import RQKMeansTokenizer, RQVAEConfig
+from slate_basket.models.tokenizers.rq_vae import RQVAEConfig
 
 
 def synthetic_data(args):
@@ -215,11 +225,7 @@ def _fit_towers(args, features, seqs, train_ids, seed):
 
 
 def _quantizer(features, train_ids, codebook, seed, levels=3):
-    return RQKMeansTokenizer(levels, codebook, seed=seed).fit(features[train_ids])
-
-
-def _raw_sids(book, features, depth):
-    return {i: tuple(map(int, sid)) for i, sid in enumerate(book.transform(features, n_levels=depth)[0])}
+    return fit_stage_d_rq(features, levels, codebook, seed=seed, train_rows=train_ids)
 
 
 def _fit_backbone(args, buckets, config, seqs, trial, sizes):
@@ -253,21 +259,6 @@ def _text_probe(items, reference, feature):
             "by_leaf": result}
 
 
-def _slot_contexts(data, events, leaves, pools, grader):
-    """A/B retain their graph-qualified event slice; reuse the frozen graded slots."""
-    for event in events:
-        anchor, target = event.history[-1], event.target_item
-        label = data.compatibility_oracle.relation(anchor, target)
-        for relation, leaf, pool in pools.for_anchor(anchor, leaves[anchor]):
-            if relation == label and leaf == leaves.get(target):
-                if relation == "complement" and not grader.compatibility.is_strict_complement(anchor, target, label, leaves):
-                    continue
-                gains = grader.gains(anchor, relation, pool)
-                if target in gains:
-                    yield event, {"anchor": anchor, "candidates": pool, "relevant": gains, "gains": gains,
-                                  "relation": relation, "event_id": event.user_id}
-
-
 def _latency(device, predict, *args, **kwargs):
     if device == "cuda":
         torch.cuda.synchronize()
@@ -278,7 +269,8 @@ def _latency(device, predict, *args, **kwargs):
     return [i for i, _ in ranked], (perf_counter() - t) * 1000
 
 
-def _rank_ladder_arm(model, request, buckets, arm, veto, k, beam_width):
+def _rank_ladder_arm(model, request, buckets, arm, build_veto, k, beam_width):
+    veto = build_veto() if arm in {"R5_5B", "R6a", "R6c"} else None
     blocked = veto if arm in {"R6a", "R6c"} else None
     limit = 5 * k if arm == "R5_5B" else k
     ranked = rank_candidate_buckets(model, request, buckets, k=limit, beam_width=beam_width, excluded_items=blocked)
@@ -286,7 +278,7 @@ def _rank_ladder_arm(model, request, buckets, arm, veto, k, beam_width):
 
 
 def _ladder(args, data, items, leaves, prices, qualified, stage, diagnostics, evaluation):
-    oracle_ids = data.compatibility_oracle.items
+    oracle_ids = data.compatibility_oracle.metadata
     if "oracle_parent_asin" not in oracle_ids or not oracle_ids.item_idx.is_unique:
         raise ValueError("Prepared oracle requires unique canonical parent mappings")
     canonical = dict(zip(oracle_ids.item_idx, oracle_ids.oracle_parent_asin, strict=True))
@@ -299,130 +291,142 @@ def _ladder(args, data, items, leaves, prices, qualified, stage, diagnostics, ev
     if not events:
         raise ValueError("No held-out reference-parent events after audit admission")
     baseline, encode = _encoding(args, items, ids)
-    dose = {r: encode(texts) for r, texts in matched_attribute_salience_doses(
-        items, projected, model_path=None if args.synthetic else args.text_model).items()}
-    # R4 structures the interface separately; R4(r) only repeats a prefix on
-    # otherwise unchanged text with the very same generic encoder.
-    structured = [("Interface: " + "; ".join(f"{key} = {v}" for key, vs in sorted(projected[i].items())
-                                              for v in sorted(vs)) + ". Product: " + text)
-                  if projected[i] else text for i, text in enumerate(strict_amazon_item_texts(items))]
-    e, e_struct = encode(baseline), encode(structured)
     seqs = _prepare_sequences(train, set(leaves), sizes)
     pools = freeze_ladder_slot_pools(leaves, accessory)
     tiers = fit_price_tiers(ids, leaves, prices)
-    evaluation.update(pools=pools, tiers=tiers, accessory=accessory, canonical_parents=canonical)
+    evaluation.update(pools=pools, tiers=tiers, accessory=accessory, canonical_parents=canonical,
+                      strictness_train_table=train_compat)
     native = freeze_stage_c_pools(leaves, {}, Counter(i for seq in train.values() for i in seq), args.pool_size).native
     C._json(stage / "slot_pools.json", {**pools.as_dict(), "native_next_item": native})
-    contexts = list(_slot_contexts(data, events, leaves, pools, SlotGrader(data.compatibility_oracle, tiers)))
+    contexts = list(diagnostic_slot_contexts(events, leaves, pools))
     if not contexts:
-        raise ValueError("No eligible graph-labelled same-leaf substitute or strict complement diagnostic slots")
+        raise ValueError("No nonempty catalog-defined diagnostic slots")
+    evaluation["diagnostic_contexts"] = contexts
     slots = [slot for _, slot in contexts]
-    requests = [make_prediction_request(event.user_id, event.history, slot["candidates"], request_id=event.user_id,
-                                        pool_id="diagnostic_target_leaf") for event, slot in contexts]
     # Keep the compatibility rule/leaf policy fixed after train fitting. The
     # attribute lookup is the same projection used by R4, R6b and R6c.
     compat = TrainCompatibilityTable(projected, train_compat.co_purchase_counts)
     key_size = args.codebook_size
     config = _t5_config(args.synthetic)
-    diagnostics.update({"backbone": asdict(config), "comparison_b_pool": "complete_target_leaf",
+    diagnostics.update({"backbone": asdict(config), "comparison_b_pool": "complete_anchor_defined_slot_leaf",
                         "reference_cohort": {"n_items_excluded_without_leaf": len(items) - len(ref),
                                              "n_events_admitted": len(events), "n_events_total": len(data.test)},
-                        "capacity_sweep": run_capacity_sweep(e[ids], codebook_sizes=(2, 4) if args.synthetic else
-                                                            (64, 128, 256, 512, 1024), seed=args.seed),
+                        "capacity_sweep": {},
                         "comparison_a": {}, "comparison_b": {}, "index": {},
                         "comparison_a_random_floor": "one uniform without-replacement slate per slot, shared by seed",
-                        "salience": {r: _text_probe(items, ref, x) for r, x in dose.items()},
+                        "salience": {},
                         "budget": {"epochs": args.epochs, "batch_size": args.batch_size, "beam": args.beam_width,
                                    "k": args.k, "pool": "separate_complete_leaf_slots", "K": key_size},
                         "gain_policy": "linear 0/1/2; same-leaf substitute graph or structured compatibility; "
                                        "extra gain for a match in train-fitted relative leaf price terciles"})
-    shares = [diagnostics["salience"][r]["overall"] for r in dose]
+    metadata = {}
+
+    def store_a(trial, variant, head, raw, quantized, refitted):
+        write_diagnostic_rows(diagnostic_slate_path(stage, trial, variant), comparison_a_slates(
+            head, raw, quantized, slots, refitted_scorer=refitted, k=args.k, seed=trial))
+
+    def index_sources():
+        e = encode(baseline)
+        for trial in args.seeds:
+            e_tensor, scorer = _fit_towers(args, e, seqs, ids, trial)
+            diagnostics["capacity_sweep"][trial] = run_capacity_sweep(
+                e, train_rows=ids, continuous_features=e_tensor, scorer=scorer, slots=slots,
+                codebook_sizes=stage_d_capacity_sizes(args.synthetic), seed=trial, k=args.k, slate_directory=stage)
+            book = _quantizer(e, ids, key_size, trial, levels=4)
+            reconstructed, fit_head = _fit_towers(
+                args, stage_d_rq_reconstruct(book, e, 3, device=args.device), seqs, ids, trial)
+            store_a(trial, "identity", scorer, e_tensor, e_tensor, scorer)
+            store_a(trial, "R0", scorer, e_tensor, reconstructed, fit_head)
+            del reconstructed, fit_head
+            with torch.inference_mode():
+                # Train-only candidate tower provides the R3 task projection.
+                task_feature = scorer.candidate_tower(e_tensor).cpu().numpy()
+            del e_tensor, scorer
+            raw = stage_d_rq_sids(book, e, 3)
+            yield trial, "R0", expand_r0_collision_buckets(raw), [key_size] * 3
+            attr = AttributePrependedSIDTokenizer().fit(train_compat.item_attributes)
+            yield (trial, "R6b", expand_r0_collision_buckets(attr.transform(raw, projected), expected_length=4),
+                   [1 + len(attr.attribute_codes_), *([key_size] * 3)])
+            del raw
+            yield trial, "R1_L4", expand_r0_collision_buckets(stage_d_rq_sids(book, e, 4), expected_length=4), [key_size] * 4
+            wide = _quantizer(e, ids, 4 * key_size, trial)
+            yield trial, "R1_K4", expand_r0_collision_buckets(stage_d_rq_sids(wide, e, 3)), [4 * key_size] * 3
+            task_book = _quantizer(task_feature, ids, key_size, trial)
+            yield trial, "R3", expand_r0_collision_buckets(stage_d_rq_sids(task_book, task_feature, 3)), [key_size] * 3
+            del task_feature
+        del e
+        # A single structured encoding, delayed until all baseline fits are done.
+        structured = [("Interface: " + "; ".join(f"{key} = {v}" for key, vs in sorted(projected[i].items())
+                                                  for v in sorted(vs)) + ". Product: " + text)
+                      if projected[i] else text for i, text in enumerate(baseline)]
+        e_struct = encode(structured)
+        del structured
+        for trial in args.seeds:
+            book = _quantizer(e_struct, ids, key_size, trial)
+            yield trial, "R4", expand_r0_collision_buckets(stage_d_rq_sids(book, e_struct, 3)), [key_size] * 3
+
+    for trial, source, buckets, level_sizes in index_sources():
+        model = _fit_backbone(args, buckets, config, seqs, trial, level_sizes)
+        checkpoint = f"seed{trial}/{source}"
+        if source == "R0":
+            requests = (make_prediction_request(event.user_id, event.history, slot["candidates"],
+                                                request_id=event.user_id, pool_id=slot["pool_id"])
+                        for event, slot in contexts)
+            write_diagnostic_rows(diagnostic_slate_path(stage, trial), comparison_b_slates(
+                model, requests, buckets, beam_width=args.beam_width, k=args.k, slots=slots))
+        diagnostics["index"].setdefault(trial, {})[source] = {
+            "n_paths": len(buckets.buckets), "sid_tokens": len(level_sizes), "item_count": len(items),
+            "collision_rate": buckets.collision_rate, "mean_bucket_size": buckets.mean_bucket_size,
+            "model_parameters": sum(p.numel() for p in model.parameters())}
+        arms = (("R0", "R2", "R2_5B", "R5", "R5_5B", "R6a") if source == "R0" else
+                ("R6b", "R6c") if source == "R6b" else (source,))
+        for arm in arms:
+            width = args.beam_width * (5 if arm in {"R2", "R2_5B", "R5_5B"} else 1)
+            metadata[trial, arm] = {"checkpoint_id": checkpoint, "beam_width": width,
+                                    "sid_length": len(level_sizes), "budget": diagnostics["budget"]}
+        for event in events:
+            a = event.history[-1]
+            jobs = itertools.chain(pools.for_anchor(a, leaves[a]), (("native_next_item", None, native),))
+            for relation, leaf, pool in jobs:
+                request = make_prediction_request(event.user_id, event.history, pool, request_id=event.user_id,
+                                                  pool_id=f"deployment:{relation}:{leaf}")
+                def build_veto():
+                    return r6a_excluded_items(a, pool, leaves, accessory, compat)
+
+                base = {}
+                for arm in arms:
+                    width = metadata[trial, arm]["beam_width"]
+                    if arm == "R2_5B":
+                        slate, latency = base["R2"]
+                    elif arm == "R5":
+                        t = perf_counter()
+                        veto = build_veto()
+                        slate = [i for i in base["R0"][0] if i not in veto]
+                        latency = base["R0"][1] + (perf_counter() - t) * 1000
+                    else:
+                        slate, latency = _latency(args.device, _rank_ladder_arm, model, request, buckets,
+                                                  arm, build_veto, args.k, width)
+                    base[arm] = (slate, latency)
+                    yield {"seed": trial, "event_id": event.user_id, "anchor": a, "arm": arm, "slate": slate,
+                           "section": "native_next_item" if leaf is None else "slot",
+                           "relation": relation, "slot_leaf": leaf, "latency_ms": latency, "model": "t5_small"}
+        del model, buckets
+    # Load only one dose matrix at a time; reuse it across seeds before releasing it.
+    for r, texts in matched_attribute_salience_doses(
+            items, projected, model_path=None if args.synthetic else args.text_model).items():
+        feature = encode(texts)
+        diagnostics["salience"][r] = _text_probe(items, ref, feature)
+        for trial in args.seeds:
+            raw, head = _fit_towers(args, feature, seqs, ids, trial)
+            small = _quantizer(feature, ids, key_size, trial)
+            q, refitted = _fit_towers(args, stage_d_rq_reconstruct(small, feature, 3, device=args.device), seqs, ids, trial)
+            store_a(trial, f"R4_r{r}", head, raw, q, refitted)
+            del raw, head, q, refitted, small
+        del feature
+    shares = [value["overall"] for value in diagnostics["salience"].values()]
     shares = [x["between_group_variance_share"] if x is not None else None for x in shares]
     diagnostics["salience_increasing"] = (all(b >= a for a, b in itertools.pairwise(shares)) and shares[-1] > shares[0]
                                          if all(x is not None for x in shares) else None)
-    metadata = {}
-    for trial in args.seeds:
-        e_tensor, scorer = _fit_towers(args, e, seqs, ids, trial)
-        book = _quantizer(e, ids, key_size, trial, levels=4)
-        bucket0 = expand_r0_collision_buckets(_raw_sids(book, e, 3))
-        reconstructed, fit_head = _fit_towers(args, book.reconstruct(e, n_levels=3), seqs, ids, trial)
-        a_options = {"k": args.k, "seed": trial}
-        identity = evaluate_comparison_a(scorer, e_tensor, e_tensor, slots, refitted_scorer=scorer,
-                                         slate_path=diagnostic_slate_path(stage, trial, "identity"), **a_options)
-        comparison_a = {"identity": {key: value for key, value in identity.items() if key != "slots"}}
-        comparison_a["R0"] = evaluate_comparison_a(scorer, e_tensor, reconstructed, slots,
-                                                    refitted_scorer=fit_head, **a_options,
-                                                    slate_path=diagnostic_slate_path(stage, trial, "R0"))
-        for r, feature in dose.items():
-            raw, head = _fit_towers(args, feature, seqs, ids, trial)
-            small = _quantizer(feature, ids, key_size, trial)
-            q, refitted = _fit_towers(args, small.reconstruct(feature), seqs, ids, trial)
-            variant = f"R4_r{r}"
-            comparison_a[variant] = evaluate_comparison_a(
-                head, raw, q, slots, refitted_scorer=refitted, **a_options,
-                slate_path=diagnostic_slate_path(stage, trial, variant))
-        diagnostics["comparison_a"][trial] = comparison_a
-        with torch.inference_mode():
-            # Train-task-driven semantic encoder arm: the train-only candidate
-            # tower learns next-item relevance; its projection is re-quantized.
-            task_feature = scorer.candidate_tower(e_tensor).cpu().numpy()
-        attr = AttributePrependedSIDTokenizer().fit(train_compat.item_attributes)
-        attr_codes = attr.transform(_raw_sids(book, e, 3), projected)
-        wide = _quantizer(e, ids, 4 * key_size, trial)
-        structured_book = _quantizer(e_struct, ids, key_size, trial)
-        task_book = _quantizer(task_feature, ids, key_size, trial)
-        indexed = (
-            ("R0", bucket0, [key_size] * 3),
-            ("R1_L4", expand_r0_collision_buckets(_raw_sids(book, e, 4), expected_length=4), [key_size] * 4),
-            ("R1_K4", expand_r0_collision_buckets(_raw_sids(wide, e, 3)), [4 * key_size] * 3),
-            ("R3", expand_r0_collision_buckets(_raw_sids(task_book, task_feature, 3)), [key_size] * 3),
-            ("R4", expand_r0_collision_buckets(_raw_sids(structured_book, e_struct, 3)), [key_size] * 3),
-            ("R6b", expand_r0_collision_buckets(attr_codes, expected_length=4),
-             [1 + len(attr.attribute_codes_), *([key_size] * 3)]),
-        )
-        diagnostics["index"][trial] = {}
-        for source, buckets, level_sizes in indexed:
-            model = _fit_backbone(args, buckets, config, seqs, trial, level_sizes)
-            checkpoint = f"seed{trial}/{source}"
-            if requests and source == "R0":
-                diagnostics["comparison_b"][trial] = evaluate_comparison_b(
-                    model, requests, buckets, beam_width=args.beam_width, k=args.k,
-                    relevance=[s["gains"] for s in slots], slate_path=diagnostic_slate_path(stage, trial),
-                )
-            diagnostics["index"][trial][source] = {
-                "n_paths": len(buckets.buckets), "sid_tokens": len(level_sizes), "item_count": len(items),
-                "collision_rate": buckets.collision_rate, "mean_bucket_size": buckets.mean_bucket_size,
-                "model_parameters": sum(p.numel() for p in model.parameters())}
-            arms = (("R0", "R2", "R2_5B", "R5", "R5_5B", "R6a") if source == "R0" else
-                    ("R6b", "R6c") if source == "R6b" else (source,))
-            for arm in arms:
-                width = args.beam_width * (5 if arm in {"R2", "R2_5B", "R5_5B"} else 1)
-                metadata[trial, arm] = {"checkpoint_id": checkpoint, "beam_width": width,
-                                        "sid_length": len(level_sizes), "budget": diagnostics["budget"]}
-            for event in events:
-                a = event.history[-1]
-                jobs = itertools.chain(pools.for_anchor(a, leaves[a]), (("native_next_item", None, native),))
-                for relation, leaf, pool in jobs:
-                    request = make_prediction_request(event.user_id, event.history, pool, request_id=event.user_id,
-                                                      pool_id=f"deployment:{relation}:{leaf}")
-                    veto = r6a_excluded_items(a, pool, leaves, accessory, compat)
-                    base = {}
-                    for arm in arms:
-                        width = metadata[trial, arm]["beam_width"]
-                        if arm == "R2_5B":
-                            slate, latency = base["R2"]
-                        elif arm == "R5":
-                            t = perf_counter()
-                            slate = [i for i in base["R0"][0] if i not in veto]
-                            latency = base["R0"][1] + (perf_counter() - t) * 1000
-                        else:
-                            slate, latency = _latency(args.device, _rank_ladder_arm, model, request, buckets,
-                                                      arm, veto, args.k, width)
-                        base[arm] = (slate, latency)
-                        yield {"seed": trial, "event_id": event.user_id, "anchor": a, "arm": arm, "slate": slate,
-                               "section": "native_next_item" if leaf is None else "slot",
-                               "relation": relation, "slot_leaf": leaf, "latency_ms": latency, "model": "t5_small"}
-            del model
     diagnostics["arm_metadata"] = [{"seed": s, "arm": a, **m} for (s, a), m in metadata.items()]
 
 
@@ -440,6 +444,9 @@ def _cross_model(args, data, items, leaves, qualified, diagnostics):
     config = _t5_config(True) if args.synthetic else None
     rq = RQVAEConfig(input_dim=features.shape[1], n_levels=3, codebook_size=args.codebook_size,
                      latent_dim=8 if args.synthetic else 128, hidden_dims=() if args.synthetic else (256,))
+    lc_rq = RQVAEConfig(input_dim=rq.input_dim, n_levels=4, codebook_size=rq.codebook_size,
+                        latent_dim=rq.latent_dim, hidden_dims=rq.hidden_dims)
+    lc_budget = lc_rec_training_budget(args)
     atomic = HSTUConfig(d_model=16 if args.synthetic else 128, n_heads=2 if args.synthetic else 4,
                         n_layers=1 if args.synthetic else 2, epochs=args.epochs, batch_size=args.batch_size,
                         use_full_softmax=args.synthetic)
@@ -452,30 +459,36 @@ def _cross_model(args, data, items, leaves, qualified, diagnostics):
                                       tokenizer_fit=budget, device=args.device),
             lambda: DIGERRecommender(tokenizer_config=rq, backbone_config=config, fit_config=budget,
                                     tokenizer_fit=budget, device=args.device)]
-        if args.lc_rec_weights:
+        if lc_budget:
             builders.append(lambda: LCRecRecommender(model_path=args.lc_rec_weights, device=args.device,
-                                                     config=LCRecConfig(epochs=args.epochs)))
+                                                     config=LCRecConfig(**lc_budget)))
         for build in builders:
             model = build()
             fit = {"seed": trial, "train_group_sizes": groups}
             if isinstance(model, HSTUNextItemRecommender):
                 losses = model.fit_next_item_sequences(train, **fit)
             elif isinstance(model, LCRecRecommender):
-                losses = model.fit_next_item_sequences(train, features, items_df=items, tokenizer_fit=budget, **fit)
+                losses = model.fit_next_item_sequences(train, features, items_df=items, rqvae_config=lc_rq,
+                                                       tokenizer_fit=budget, **fit)
             else:
                 losses = model.fit_next_item_sequences(train, features, **fit)
             diagnostics["cross_model"][f"{trial}/{model.model_id}"] = {
                 "train_losses": losses, "implementation": "in_repo_reimplementation", "reproduction_verified": False}
+            if isinstance(model, LCRecRecommender):
+                diagnostics["cross_model"][f"{trial}/{model.model_id}"].update(training=lc_budget, rqvae=asdict(lc_rq))
             for event in events:
                 a = event.history[-1]
                 req = make_prediction_request(event.user_id, event.history, pools.native, request_id=event.user_id,
                                               pool_id="native_next_item")
-                veto = r6a_excluded_items(a, req.candidate_pool, leaves, data.model.complement_leaves_by_leaf,
-                                          data.model.train_compat_table)
                 decode = {} if isinstance(model, HSTUNextItemRecommender) else {"beam_width": args.beam_width}
-                for arm, excluded in (("base", None), ("R6a", veto)):
-                    slate, latency = _latency(args.device, model.recommend_next_item, req, args.k,
-                                              excluded_items=excluded, **decode)
+
+                def predict(arm):
+                    veto = r6a_excluded_items(a, req.candidate_pool, leaves, data.model.complement_leaves_by_leaf,
+                                              data.model.train_compat_table) if arm == "R6a" else None
+                    return model.recommend_next_item(req, args.k, excluded_items=veto, **decode)
+
+                for arm in ("base", "R6a"):
+                    slate, latency = _latency(args.device, predict, arm)
                     yield {"seed": trial, "event_id": event.user_id, "anchor": a, "arm": arm,
                            "slate": slate, "latency_ms": latency, "model": model.model_id}
             del model
@@ -483,9 +496,17 @@ def _cross_model(args, data, items, leaves, qualified, diagnostics):
 
 def _score_and_report(args, data, stage, diagnostics, leaves, prices, parents, evaluation):
     accessory = evaluation.pop("accessory", data.model.complement_leaves_by_leaf)
+    train_table = evaluation.pop("strictness_train_table", data.model.train_compat_table)
+    strictness = fit_leaf_strictness_threshold(train_table, leaves, accessory)
+    diagnostics.update(compat_rule_source=train_table.source, relation_definition=RELATION_DEFINITION, leaf_strictness={
+        "fit_cohort": "parent_disjoint_train_text" if args.mode == "ladder" else "train_text",
+        "definition": "incompatible_fraction_of_known_train_pairs_by_target_leaf",
+        "median_threshold": strictness.threshold, "comparison": ">=",
+        "by_leaf": dict(strictness.strictness_by_leaf), "known_pairs_by_leaf": dict(strictness.known_pairs_by_leaf),
+    })
     metrics, exposure = score_stage_d_slates(
         C._jsonl_read(stage / "slates.jsonl"), data.test, data.compatibility_oracle, leaves, prices, parents,
-        accessory, data.model.accessory_source, k=args.k, **evaluation,
+        accessory, data.model.accessory_source, k=args.k, leaf_strictness=strictness, **evaluation,
     )
     if not metrics:
         raise ValueError("No stored test slates to evaluate")
@@ -528,6 +549,9 @@ def _run(args, stage, preflight):
     predictions = (_ladder(args, data, items, leaves, prices, qualified, stage, diagnostics, evaluation)
                    if args.mode == "ladder" else _cross_model(args, data, items, leaves, qualified, diagnostics))
     C._jsonl_write(stage / "slates.jsonl", predictions)
+    if args.mode == "ladder":
+        finish_ladder_diagnostics(args, stage, diagnostics, evaluation.pop("diagnostic_contexts"),
+                                  data.compatibility_oracle, evaluation["tiers"], leaves, evaluation["accessory"])
     count = _score_and_report(args, data, stage, diagnostics, leaves, prices, parents, evaluation)
     C._json(stage / "diagnostics.json", diagnostics)
     return count
@@ -549,6 +573,7 @@ def _run_config(args, preflight):
                            "files": {p.relative_to(path).as_posix(): identity(p) for p in sorted(path.rglob("*"))
                                      if p.is_file()} if path.is_dir() else None}
     return {"arguments": config, "training": asdict(NextItemFitConfig(args.epochs, args.batch_size)),
+            "lc_rec_training": lc_rec_training_budget(args),
             "decoding": {"beam_width": args.beam_width, "k": args.k, "pool_size": args.pool_size,
                          "length_penalty": 0.0, "repetition_penalty": 1.0},
             "ladder_backbone": asdict(_t5_config(args.synthetic)) if args.mode == "ladder" else None,
@@ -582,6 +607,7 @@ def _publish(args, preflight):
         run_config = _run_config(args, preflight)
         owner = {"dataset": C.DATASET, "protocol": PROTOCOL, "mode": args.mode, "seed": args.seed,
                      "seeds": args.seeds, "synthetic": args.synthetic, "interaction_source": args.interaction_source,
+                     "compat_rule_source": TRAIN_COMPAT_RULE_SOURCE,
                      "allow_cross_period_text": args.allow_cross_period_text,
                      "prepared": str(args.prepared.resolve()) if args.prepared else None, "run_config": run_config}
         if any(locked.iterdir()):

@@ -6,19 +6,28 @@ import socket
 import subprocess
 import sys
 from contextlib import redirect_stderr
+from dataclasses import replace
+from functools import partial
 from importlib import import_module
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
+from weakref import ref
 
 import numpy as np
 import pandas as pd
 import pytest
 import torch
 from torch import nn
+from tokenizers import Tokenizer
+from tokenizers.models import BPE, WordLevel
+from tokenizers.pre_tokenizers import ByteLevel, Whitespace
+from tokenizers.processors import TemplateProcessing
+from tokenizers.trainers import BpeTrainer
+from transformers import PreTrainedTokenizerFast, Qwen2Config, Qwen2ForCausalLM
 
-from slate_basket.data.amazon_relational import CompatibilityOracle
-from slate_basket.evaluation import ladder_diagnostics
+from slate_basket.data.amazon_relational import CompatibilityOracle, TrainCompatibilityTable
+from slate_basket.evaluation import compatibility, ladder_diagnostics
 from slate_basket.evaluation.compatibility import FrozenDualTowerScorer, fill_at_k
 from slate_basket.evaluation.ladder_diagnostics import (
     DEPLOYMENT_PAIRS,
@@ -31,6 +40,7 @@ from slate_basket.evaluation.ladder_diagnostics import (
     expand_r0_collision_buckets,
     extract_incompatibility_review_signal,
     fit_price_tiers,
+    fit_stage_d_rq,
     freeze_ladder_slot_pools,
     paired_pie_contrasts,
     rank_candidate_buckets,
@@ -39,6 +49,8 @@ from slate_basket.evaluation.ladder_diagnostics import (
     score_stored_comparison_a,
     score_stored_comparison_b,
     split_reference_parents_70_10_20,
+    stage_d_rq_reconstruct,
+    stage_d_rq_sids,
     summarize_stage_d_metrics,
     tost_equivalence_test,
 )
@@ -53,6 +65,7 @@ from slate_basket.models.tokenizers.attr_sid import (
     matched_attribute_salience_doses,
     project_train_attribute_vocabulary,
 )
+from slate_basket.models.tokenizers.rq_vae import RQKMeansTokenizer
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -151,23 +164,32 @@ def test_frozen_slot_pools_use_each_leaf_and_grade_the_stored_slate():
         0: 0, 1: 1, 2: 2, 3: 2}
 
 
-def test_next_item_section_74_excludes_cross_leaf_substitutes_and_unspecified_complements():
-    leaves = {0: "body", 1: "body", 2: "other_body", 3: "adapter", 4: "adapter", 5: "other",
-              6: "adapter", 7: "adapter"}
-    accessory = {"body": ("adapter",)}
-    oracle_items = pd.DataFrame({"item_idx": list(leaves), "mixed_parent": False,
-                                 "spec__connector": [["usb"], [], ["usb"], [], ["usb"], ["usb"], ["bad"], ["usb"]]})
+def test_native_next_item_section_74_dual_edges_and_separate_strictness_reports():
+    leaves = {0: "body", 1: "body", 2: "other_body", 3: "adapter", 4: "adapter", 5: "other", 6: "risky",
+              7: "adapter", 8: "body", 9: "unrated", 10: "body", 11: "adapter", 12: "risky"}
+    accessory = {"body": ("adapter", "risky", "unrated")}
+    oracle_items = pd.DataFrame({"item_idx": range(10), "mixed_parent": False,
+                                 "spec__connector": [["usb"], [], ["usb"], [], ["usb"], ["usb"], ["bad"],
+                                                     ["usb"], ["usb"], ["usb"]]})
     oracle = CompatibilityOracle(oracle_items, frozenset({(0, 1), (0, 2), (0, 7)}),
-                                 frozenset({(0, 3), (0, 4), (0, 5), (0, 6), (0, 7)}))
-    events = [SimpleNamespace(user_id=str(i), target_item=i, history=(0,)) for i in range(1, 8)]
+                                 frozenset((0, i) for i in (1, 3, 4, 5, 6, 7, 8, 9)))
+    assert oracle.relation(0, 7) == "ambiguous" and oracle.relation(0, 8) == "complement"
+    train = TrainCompatibilityTable({i: {"connector": frozenset({value})}
+                                     for i, value in ((10, "usb"), (11, "usb"), (12, "bad"))}, {})
+    fit = compatibility.fit_leaf_strictness_threshold(train, leaves, accessory)
+    assert fit.threshold == .5
+    events = [SimpleNamespace(user_id=str(i), target_item=i, history=(0,)) for i in range(1, 10)]
     slates = [{"arm": "base", "event_id": str(i), "anchor": 0, "seed": 13, "model": "hstu",
-               "latency_ms": 1, "slate": [i]} for i in range(1, 8)]
-    rows, _ = score_stage_d_slates(slates, events, oracle, leaves, {}, {0: "p"}, accessory, "preregistered", k=1)
-    assert [(r["relation"], r["strict_complement"]) for r in rows] == [
-        ("substitute", False), ("other", False), ("other", False), ("complement", True),
-        ("other", False), ("complement", False), ("other", False)]
+               "latency_ms": 1, "slate": [i]} for i in range(1, 10)]
+    rows, _ = score_stage_d_slates(slates, events, oracle, leaves, {}, {0: "p"}, accessory, "preregistered",
+                                  k=1, leaf_strictness=fit)
+    assert [(r["relation"], r["pair_hard_interface_match"], r["strict_complement_leaf"]) for r in rows] == [
+        ("substitute", False, False), ("other", False, False), ("other", False, False), ("complement", True, False),
+        ("other", False, False), ("complement", False, True), ("complement", True, False), ("other", False, False),
+        ("complement", True, None)]
     summary = {r["relation"]: r["n_events"] for r in summarize_stage_d_metrics(rows)}
-    assert summary == {"overall": 7, "substitute": 1, "complement": 2, "strict_complement": 1, "other": 4}
+    assert summary == {"overall": 9, "substitute": 1, "complement": 4, "other": 4, "strict_complement_leaf": 1,
+                       "loose_complement_leaf": 2, "unrated_complement_leaf": 1, "pair_hard_interface_match": 3}
 
 
 def test_salience_doses_and_train_only_four_token_sid():
@@ -236,8 +258,43 @@ def test_salience_maximum_prefix_reserves_identical_long_body_under_real_token_b
     assert [doses[r][0] for r in doses] == [" ".join([prefix] * r + [body]) for r in doses]
     lengths = tokenizer([x[0] for x in doses.values()], add_special_tokens=True)["length"]
     assert lengths[-1] <= 512 and lengths[-1] + 3 > 512
-    with pytest.raises(ValueError, match="prefix alone"):
-        matched_attribute_salience_doses(items, attrs, tokenizer=tokenizer, max_tokens=4)
+    assert matched_attribute_salience_doses(items, attrs, tokenizer=tokenizer, max_tokens=4) == {
+        r: [""] for r in (0, 1, 2, 4)}
+    with pytest.raises(ValueError, match="special tokens alone"):
+        matched_attribute_salience_doses(items, attrs, tokenizer=tokenizer, max_tokens=1)
+
+
+def test_salience_caps_25_device_tags_lexically_at_the_actual_r4_budget():
+    original = "Body fits " + ", ".join(f"iPhone {i}" for i in range(1, 26)) + " with extra body text"
+    items = pd.DataFrame({"item_idx": [0], "title": [original]})
+    attrs = extract_train_item_attributes(items, [0])
+    assert len(attrs[0]["device"]) == 25
+    full = apply_attribute_salience_dose(items, attrs, 1)[0]
+    tags = full.removesuffix(" " + original).split()
+    assert tags == [f"<attr:device={value.replace(' ', '_')}>" for value in sorted(attrs[0]["device"])]
+    raw = Tokenizer(BPE(unk_token="[UNK]"))
+    raw.pre_tokenizer = ByteLevel(add_prefix_space=False)
+    raw.train_from_iterator([original, full] * 3, BpeTrainer(vocab_size=128, special_tokens=["[UNK]", "[BOS]", "[EOS]"]))
+    raw.post_processor = TemplateProcessing(single="[BOS] $A [EOS]", special_tokens=[("[BOS]", 1), ("[EOS]", 2)])
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=raw, unk_token="[UNK]")
+    budget = 64
+
+    def render(n, r, body):
+        return " ".join([*tags[:n] * r, body]).strip()
+
+    def fits(n):
+        return all(len(tokenizer.encode(render(n, r, body))) <= budget
+                   for r in (0, 1, 2, 4) for body in ("", "Body"))
+
+    n = max(i for i in range(26) if fits(i))
+    assert 0 < n < 25
+    doses = matched_attribute_salience_doses(items, attrs, tokenizer=tokenizer, max_tokens=budget)
+    body = doses[0][0]
+    assert body.startswith("Body") and original.startswith(body)
+    for r, (text,) in doses.items():
+        assert text == render(n, r, body)
+        assert len(tokenizer.encode(text)) <= budget
+    assert not fits(n + 1)
 
 
 def test_comparison_a_identity_low_headroom_and_real_nested_mse():
@@ -261,6 +318,113 @@ def test_comparison_a_identity_low_headroom_and_real_nested_mse():
         assert [r["L"] for r in rows] == [2, 3, 4]
         mse = [r["training_mse"] for r in rows]
         assert mse[0] > mse[1] > mse[2] >= 0
+
+
+def test_stage_d_catalog_rq_bounds_chunks_and_float32_results():
+    rows = np.arange(33, dtype=np.float32).reshape(11, 3)
+    calls = []
+
+    class SmallBook:
+        def transform(self, block, *, n_levels):
+            assert len(block) <= 4 and n_levels == 3
+            calls.append((len(block), int(block[0, 0])))
+            return block.astype(np.int64), block.astype(np.float64) / 3
+
+        def reconstruct(self, block, *, n_levels):
+            return self.transform(block, n_levels=n_levels)[1]
+
+    book = SmallBook()
+    assert stage_d_rq_sids(book, rows, 3, block_rows=4) == dict(enumerate(map(tuple, rows.astype(int))))
+    restored = stage_d_rq_reconstruct(book, rows, 3, block_rows=4)
+    assert restored.dtype == torch.float32
+    np.testing.assert_array_equal(restored.numpy(), (rows.astype(np.float64) / 3).astype(np.float32))
+    assert calls == [(4, 0), (4, 12), (3, 24)] * 2
+
+
+def test_stage_d_rq_fit_matches_unblocked_codebooks_and_prefixes(monkeypatch):
+    features = np.random.default_rng(71).normal(size=(25, 6)).astype(np.float32)
+    features[[0, 17]] = 0  # Reserved zero wins a no-correction assignment.
+    ids = [17, 1, 14, 0, 12, 7, 5, 3, 20, 2, 4]
+    reference = RQKMeansTokenizer(4, 5, seed=19).fit(features[ids])
+    prefixes = {depth: reference.transform(features, n_levels=depth) for depth in range(1, 5)}
+    original = RQKMeansTokenizer._step
+    fit_steps = []
+
+    def bounded(residual, book, **kwargs):
+        assert residual.dtype == np.float64 and len(residual) <= 4
+        fit_steps.append(len(residual))
+        return original(residual, book, **kwargs)
+
+    monkeypatch.setattr(RQKMeansTokenizer, "_step", staticmethod(bounded))
+    fitted = fit_stage_d_rq(features, 4, 5, seed=19, train_rows=ids, block_rows=4)
+    assert fit_steps == [4, 4, 3] * 4
+    np.testing.assert_array_equal(fitted.codebooks_, reference.codebooks_)
+    np.testing.assert_allclose(fitted.training_mse_, reference.training_mse_, rtol=1e-14)
+    for depth, (codes, recon) in prefixes.items():
+        assert stage_d_rq_sids(fitted, features, depth, block_rows=4) == dict(enumerate(map(tuple, codes)))
+        np.testing.assert_array_equal(stage_d_rq_reconstruct(fitted, features, depth, block_rows=4).numpy(),
+                                      recon.astype(np.float32))
+
+
+def test_capacity_ranks_heldout_catalog_with_each_frozen_prefix_by_endpoint(monkeypatch):
+    catalog = np.random.default_rng(9).normal(size=(20, 5)).astype(np.float32)
+    train = catalog[:12]
+    slots = [{"anchor": 12, "candidates": [13, 14, 15], "relation": "substitute", "gains": {13: 1, 14: 2}},
+             {"anchor": 16, "candidates": [17, 18, 19], "relation": "complement", "relevant": {18}},
+             {"anchor": 19, "candidates": [12], "relation": "complement"}]
+    relevance = [{13: 1, 14: 2}, {18: 1}, None]
+    scorer = FrozenDualTowerScorer(nn.Identity(), nn.Identity())
+    continuous = torch.tensor(catalog)
+    original = ladder_diagnostics.comparison_a_slates
+
+    def reuse_tensor(head, raw, quantized, *args, **kwargs):
+        assert raw is continuous and quantized.dtype == torch.float32
+        return original(head, raw, quantized, *args, **kwargs)
+
+    monkeypatch.setattr(ladder_diagnostics, "comparison_a_slates", reuse_tensor)
+    actual = run_capacity_sweep(catalog, codebook_sizes=(2, 5), scorer=scorer, slots=iter(slots),
+                                train_rows=range(12), continuous_features=continuous, block_rows=7, k=2)
+    assert len(actual) == 6
+    changed = []
+    for row in actual:
+        length, size = row["L"], row["K"]
+        book = RQKMeansTokenizer(4, size, seed=13).fit(train)
+        q = book.reconstruct(catalog, n_levels=length)
+        assert row["training_mse"] == pytest.approx(np.square(train - q[:len(train)]).mean(), abs=1e-6)
+        for slot, gains in zip(slots[:2], relevance[:2], strict=True):
+            def score(x):
+                a = x[slot["anchor"]]
+                ranking = sorted(slot["candidates"], key=lambda i: (-float(a @ x[i]), i))
+                return ladder_diagnostics.graded_slot_ndcg_at_k(ranking, gains, 2)
+
+            c, quantized = score(catalog), score(q)
+            changed.append(c != quantized)
+            assert row["compression_by_relation"][slot["relation"]] == pytest.approx({
+                "n_slots": 1, "C": c, "Q_frz": quantized, "C_minus_Q_frz": c - quantized})
+    assert any(changed)
+
+
+def test_capacity_with_directory_never_reads_inline_labels(tmp_path):
+    class PredictionOnlySlot(dict):
+        def __getitem__(self, key):
+            assert key not in {"gains", "relevant"}
+            return super().__getitem__(key)
+
+        def __contains__(self, key):
+            assert key not in {"gains", "relevant"}
+            return super().__contains__(key)
+
+        def get(self, key, default=None):
+            return self[key] if key in self else default
+
+    slot = PredictionOnlySlot(anchor=0, candidates=[1, 2], relation="substitute", gains={1: 2})
+    scorer = FrozenDualTowerScorer(nn.Identity(), nn.Identity())
+    features = np.eye(4, dtype=np.float32)
+    rows = run_capacity_sweep(features, lengths=(2,), codebook_sizes=(2,), scorer=scorer, slots=[slot],
+                              slate_directory=tmp_path)
+    assert set(rows[0]) == {"L", "K", "training_mse"}
+    path, = tmp_path.iterdir()
+    assert [json.loads(line)["arm"] for line in path.read_text().splitlines()] == ["C", "Q_frz"]
 
 
 @pytest.fixture
@@ -317,24 +481,24 @@ def test_diagnostic_scores_roundtrip_and_change_only_when_stored_slates_change(t
                                    refitted_scorer=scorer, k=1, slate_path=a)
     a_rows = load(a)
     assert [row["arm"] for row in a_rows] == ["C", "Q_frz", "Q_fit", "R"]
-    assert score_stored_comparison_a(a, k=1) == result and result["absolute_loss"] == 1
+    assert score_stored_comparison_a(a, k=1, relevance=[{1: 1}]) == result and result["absolute_loss"] == 1
     a_rows[1]["slate"] = a_rows[0]["slate"]
     a_rows[3]["slate"] = [2]
     save(a, a_rows)
-    replay = score_stored_comparison_a(a, k=1)
+    replay = score_stored_comparison_a(a, k=1, relevance=[{1: 1}])
     assert replay["absolute_loss"] == 0 and replay["R"] == 0
 
     b = tmp_path / "b.jsonl"
     model, request, buckets = tiny_generator
     winner = rank_candidate_buckets(model, request, buckets, k=1)[0][0]
     search = evaluate_comparison_b(model, [request], buckets, beam_width=20, k=1, relevance=[{winner}], slate_path=b)
-    assert score_stored_comparison_b(b, k=1) == search and search["rows"][1]["search_loss"] == 0
+    assert score_stored_comparison_b(b, k=1, relevance=[{winner}]) == search and search["rows"][1]["search_loss"] == 0
     b_rows = load(b)
     assert [r["decoder"] for r in b_rows] == ["G_exact", "G_B", "G_5B"]
     other = next(i for i in request.candidate_pool if i != winner)
     b_rows[1].update(slate=[other], scores=[[other, -1.]])
     save(b, b_rows)
-    row = score_stored_comparison_b(b, k=1)["rows"][1]
+    row = score_stored_comparison_b(b, k=1, relevance=[{winner}])["rows"][1]
     assert row["search_loss"] == row["missed_exact_top_k_rate"] == 1
 
 
@@ -489,7 +653,7 @@ def test_cli_fails_closed_and_refuses_foreign_directory(cli, tmp_path):
     missing = cli(args)
     assert missing.returncode == 2 and "Missing or invalid audit_join receipt" in missing.stderr and not dest.exists()
     audit = prepared.parent / "receipt.json"
-    audit.write_text(json.dumps({"dataset": "amazon_relational", "protocol": "stage_c_amazon_relational/v4",
+    audit.write_text(json.dumps({"dataset": "amazon_relational", "protocol": cli.cli_main.__globals__["C"].PROTOCOL,
                                     "mode": "audit_join", "status": "ok", "scientific_gate_passed": False}))
     failed = cli(args)
     assert failed.returncode == 2 and "did not pass the scientific gate" in failed.stderr and not dest.exists()
@@ -500,6 +664,205 @@ def test_cli_fails_closed_and_refuses_foreign_directory(cli, tmp_path):
                      "--allow-synthetic-unverified", "--overwrite"])
     assert overwrite.returncode == 2 and "foreign directory" in overwrite.stderr
     assert list(dest.iterdir()) == [foreign] and foreign.read_text() == "keep me"
+
+
+def test_cross_model_rejects_one_epoch_before_admission_or_model_load(cli, tmp_path, monkeypatch):
+    g = cli.cli_main.__globals__
+    monkeypatch.setattr(g["C"], "_verify_audit", lambda _: pytest.fail("admission must not run"))
+    dest = tmp_path / "output"
+    flags = ["--mode", "cross_model", "--output-dir", str(dest), "--synthetic", "--epochs", "1"]
+    for argv in (flags, ["--verify-receipt", *flags]):
+        result = cli(argv)
+        assert result.returncode == 2 and "cross_model requires --epochs >= 2" in result.stderr
+    assert not dest.exists()
+
+
+def test_cross_model_lc_rec_small_codebook_dedicated_budget_and_timed_veto(cli, tmp_path, monkeypatch):
+    g = cli.cli_main.__globals__
+    model_path = tmp_path / "local-only"
+    model_path.mkdir()
+    flags = ["--mode", "cross_model", "--output-dir", str(tmp_path / "run"), "--lc-rec-weights", str(model_path),
+             "--codebook-size", "2", "--batch-size", "32", "--epochs", "2", "--pool-size", "6", "--k", "1"]
+    _, defaults = g["parse_stage_d_args"](flags, "test")
+    assert g["lc_rec_training_budget"](defaults) == {"epochs": 3, "batch_size": 4, "lr": 2e-4, "max_examples": None}
+    _, args = g["parse_stage_d_args"](
+        [*flags, "--lc-rec-epochs", "1", "--lc-rec-batch-size", "2", "--lc-rec-max-examples", "3"], "test")
+    assert cli([*flags, "--lc-rec-max-examples", "0"]).returncode == 2
+    # Production flags, but inject an entirely synthetic CPU LM instead of reading weights.
+    args.synthetic = True
+    original = g["LCRecRecommender"]
+    fitted = []
+
+    class TinyLCRec(original):
+        def __init__(self, *, model_path, config, device):
+            assert model_path == args.lc_rec_weights and device == "cpu"
+            raw = Tokenizer(WordLevel({"[UNK]": 0, "[EOS]": 1}, unk_token="[UNK]"))
+            raw.pre_tokenizer = Whitespace()
+            tok = PreTrainedTokenizerFast(tokenizer_object=raw, eos_token="[EOS]", unk_token="[UNK]")
+            model = Qwen2ForCausalLM(Qwen2Config(vocab_size=2, hidden_size=16, intermediate_size=24,
+                                                num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1))
+            super().__init__(model=model, tokenizer=tok, config=config, device=device)
+            fitted.append(self)
+
+    monkeypatch.setitem(g, "LCRecRecommender", TinyLCRec)
+    clock = [0.]
+    veto_calls = []
+
+    def veto(*argv):
+        veto_calls.append(argv[:2])
+        clock[0] += .023
+        return set()
+
+    monkeypatch.setitem(g, "r6a_excluded_items", veto)
+    monkeypatch.setitem(g, "perf_counter", lambda: clock[0])
+    data = g["synthetic_data"](args)
+    data = replace(data, test=data.test[:1], model=replace(data.model, train_sequences={"u0": (0, 1, 2, 3)}))
+    items = data.model.items_model
+    leaves = dict(zip(items.item_idx, items.leaf_category, strict=True))
+    diagnostics = {}
+    rows = list(g["_cross_model"](args, data, items, leaves, None, diagnostics))
+    assert len(veto_calls) == 4 and len(rows) == 8
+    assert [row["latency_ms"] for row in rows] == pytest.approx([0, 23] * 4)
+    assert fitted[0].quantizer.config.n_levels == 4 and fitted[0].quantizer.config.codebook_size == 2
+    info = diagnostics["cross_model"]["13/lc_rec_qwen15_lora_next"]
+    budget = {"epochs": 1, "batch_size": 2, "lr": 2e-4, "max_examples": 3}
+    assert info["training"] == g["_run_config"](args, ({}, None, None))["lc_rec_training"] == budget
+    assert len(info["train_losses"]) == 1 and info["rqvae"]["latent_dim"] == 8
+
+
+def test_ladder_target_swap_keeps_every_actual_ab_request_and_persists_before_grading(cli, tmp_path, monkeypatch):
+    g = cli.cli_main.__globals__
+    _, args = g["parse_stage_d_args"](["--mode", "ladder", "--output-dir", str(tmp_path), "--synthetic",
+                                      "--k", "1", "--beam-width", "2", "--epochs", "1"], "test")
+    data = g["synthetic_data"](args)
+    items = data.model.items_model.copy()
+    items.loc[items.item_idx.isin([57, 59]), "leaf_category"] = "case"
+    data = replace(data, model=replace(data.model, items_model=items,
+                                       complement_leaves_by_leaf={"body": ("accessory", "case"), "accessory": ("body",)}))
+    oracle = data.compatibility_oracle
+    canonical = oracle.metadata.set_index("item_idx").oracle_parent_asin.to_dict()
+    split, *_ = g["_ladder_train"](data, items, canonical, args.seed)
+    anchor = next(i for i in split.loc[split.split.eq("test") & split.leaf_category.eq("body"), "item_idx"] if i < 56)
+    event = replace(data.test[anchor], target_item=(anchor + 4) % len(items))
+    targets = [event.target_item, anchor + 1, 57]  # dual-edge sub, dual-edge complement, no qualifying graph edge
+    oracle = CompatibilityOracle(oracle.metadata, oracle.substitute_edges | {(anchor, targets[1])},
+                                 oracle.complement_edges | {(anchor, targets[0])},
+                                 specs_by_item=oracle.specs_by_item, spec_columns=oracle.spec_columns)
+    data = replace(data, compatibility_oracle=oracle)
+    result = []
+    active = {}
+    actual_a, actual_b, matrices = [], [], []
+    for helper in ("stage_d_rq_sids", "stage_d_rq_reconstruct", "run_capacity_sweep", "fit_stage_d_rq"):
+        monkeypatch.setitem(g, helper, partial(g[helper], block_rows=17))
+    original_transform = RQKMeansTokenizer.transform
+
+    def bounded(self, block, **kwargs):
+        assert len(block) <= 17, "Stage D handed the shared quantizer a full catalog"
+        return original_transform(self, block, **kwargs)
+
+    monkeypatch.setattr(RQKMeansTokenizer, "transform", bounded)
+    original_a, original_b, encoding = g["comparison_a_slates"], ladder_diagnostics.rank_candidate_buckets, g["_encoding"]
+
+    def plan_a(scorer, e, e_hat, slots, **kwargs):
+        actual_a.append([(s["pool_id"], tuple(s["candidates"])) for s in slots])
+        yield from original_a(scorer, e, e_hat, slots, **kwargs)
+
+    def predict_b(backbone, request, *pos, **kwargs):
+        assert not hasattr(request, "target_item")
+        actual_b.append((request.pool_id, tuple(request.candidate_pool)))
+        return original_b(backbone, request, *pos, **kwargs)
+
+    def track_encoding(*pos):
+        baseline, encode = encoding(*pos)
+
+        def tracked(texts):
+            assert all(weak() is None for weak in matrices), "A prior full catalog encoding is still alive"
+            matrix = encode(texts)
+            matrices.append(ref(matrix))
+            return matrix
+        return baseline, tracked
+
+    def require_predictions():
+        stage = active["stage"]
+        variants = ladder_diagnostics.COMPARISON_A_VARIANTS
+        for variant in (*variants, None):
+            rows = read_rows(ladder_diagnostics.diagnostic_slate_path(stage, 13, variant))
+            assert len(rows) == (3 if variant is None else 4) * 3
+            assert all("gains" not in row for row in rows)
+        assert (stage / "slates.jsonl").stat().st_size > 0
+
+    def guard(obj, name):
+        original = getattr(obj, name)
+
+        def guarded(*pos, **kwargs):
+            require_predictions()
+            return original(*pos, **kwargs)
+
+        monkeypatch.setattr(obj, name, guarded)
+
+    guard(CompatibilityOracle, "relation")
+    guard(compatibility, "classify_next_item_relation")
+    guard(compatibility.CompatibilityGrader, "pair_hard_interface_match")
+    guard(ladder_diagnostics.SlotGrader, "gains")
+    monkeypatch.setitem(g, "comparison_a_slates", plan_a)
+    monkeypatch.setattr(ladder_diagnostics, "rank_candidate_buckets", predict_b)
+    monkeypatch.setitem(g, "_encoding", track_encoding)
+    clock = [0.]
+    original_veto = g["r6a_excluded_items"]
+
+    def timed_veto(*pos):
+        clock[0] += .017
+        return original_veto(*pos)
+
+    monkeypatch.setitem(g, "r6a_excluded_items", timed_veto)
+    monkeypatch.setitem(g, "perf_counter", lambda: clock[0])
+
+    def read_rows(path):
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    for target in targets:
+        stage = tmp_path / str(target)
+        stage.mkdir()
+        active["stage"] = stage
+        monkeypatch.setitem(g, "synthetic_data", lambda _: replace(data, test=(replace(event, target_item=target),)))
+        actual_a.clear()
+        actual_b.clear()
+        matrices.clear()
+        g["_run"](args, stage, ({}, None, None))
+        assert len(matrices) == 6 and all(x() is None for x in matrices)
+        store = json.loads((stage / "slot_pools.json").read_text())
+        expected = [(f"diagnostic:{r}:{leaf}", tuple(i for i in store["by_leaf"][leaf] if i != anchor))
+                    for r, leaf in store["slots_by_anchor_leaf"]["body"]]
+        assert len(expected) == 3 and actual_a == [expected] * 6
+        assert actual_b == [pool for pool in expected for _ in range(3)]
+        predictions = []
+        for variant in (*ladder_diagnostics.COMPARISON_A_VARIANTS, None):
+            rows = read_rows(ladder_diagnostics.diagnostic_slate_path(stage, 13, variant))
+            for row in rows:
+                pool_id, pool = expected[row["slot"]]
+                assert row["pool_id"] == pool_id and row["n_candidates"] == len(pool) and set(row["slate"]) <= set(pool)
+                row.pop("latency_ms", None)
+            predictions.append(rows)
+        result.append(predictions)
+        diag = json.loads((stage / "diagnostics.json").read_text())
+        eligible = 0 if target == 57 else 1
+        assert diag["comparison_a"]["13"]["R0"]["n_slots"] == diag["comparison_b"]["13"]["n_slots"] == eligible
+        labelled = list(ladder_diagnostics.read_diagnostic_labels(stage / "diagnostic_labels.jsonl"))
+        assert [j for j, gains in enumerate(labelled) if gains] == ([targets.index(target)] if eligible else [])
+        metric = pd.read_csv(stage / "metrics.csv")
+        native = metric[metric.section.eq("native_next_item")]
+        assert set(native.relation) == {("substitute", "complement", "other")[targets.index(target)]}
+        slates = read_rows(stage / "slates.jsonl")
+        assert [r["latency_ms"] for r in slates if r["arm"] == "R6a"] == pytest.approx([17] * 4)
+        assert not any(r["latency_ms"] for r in slates if r["arm"] == "R0")
+    assert result[0] == result[1] == result[2]
+
+
+def test_diagnostic_slots_skip_empty_same_leaf_without_dropping_accessories():
+    leaves = {0: "body", 1: "adapter"}
+    frozen = freeze_ladder_slot_pools(leaves, {"body": ("adapter", "not_in_catalog")})
+    context, = ladder_diagnostics.diagnostic_slot_contexts([SimpleNamespace(history=(0,), user_id="u")], leaves, frozen)
+    assert context[1]["relation"] == "complement" and context[1]["candidates"] == (1,)
 
 
 def test_full_overwrite_config_and_unassessed_real_receipt_stay_fail_closed(cli, tmp_path, monkeypatch):
@@ -560,6 +923,7 @@ def test_both_batch_templates_check_receipt_and_verifier_works_without_model_imp
     for filename in ("29_stage_d_models_gpu.sbatch", "29_stage_d_ladder_gpu.sbatch"):
         script = (scripts / "slurm" / filename).read_text()
         normal, verify = [line for line in script.splitlines() if "29_stage_d_genrec_and_ladder.py" in line]
+        assert script.index("\nexport TOKENIZERS_PARALLELISM=false\n") < script.index(normal)
         assert "--verify-receipt" not in normal and "--verify-receipt" in verify
         assert not normal.startswith("exec ")
     # Invoking the script entrypoint (not the in-process dispatcher) can
@@ -579,12 +943,23 @@ def test_cli_synthetic_receipts_and_stored_results_reject_placeholders(cli, tmp_
              "--reviews-by-leaf", str(reviews), "--beam-width", "5", "--k", "3"]
     cutoff = []
     real_pie = ladder_diagnostics.compute_pie_at_k
+    g = cli.cli_main.__globals__
+    data = g["synthetic_data"](SimpleNamespace(interaction_source="2018"))
+    strictness_fits = []
+    real_fit = g["fit_leaf_strictness_threshold"]
+
+    def trace_fit(table, leaves, accessory):
+        fitted = real_fit(table, leaves, accessory)
+        strictness_fits.append((table, fitted))
+        return fitted
 
     def trace_pie(*args, k):
         cutoff.append(k)
         return real_pie(*args, k=k)
 
     monkeypatch.setattr(ladder_diagnostics, "compute_pie_at_k", trace_pie)
+    monkeypatch.setitem(g, "synthetic_data", lambda _: data)
+    monkeypatch.setitem(g, "fit_leaf_strictness_threshold", trace_fit)
     result = cli(flags)
     assert result.returncode == 0, result.stderr
     receipt = json.loads((out / "receipt.json").read_text())
@@ -597,6 +972,10 @@ def test_cli_synthetic_receipts_and_stored_results_reject_placeholders(cli, tmp_
     verify = ["--verify-receipt", *flags]
     checked = cli(verify)
     assert checked.returncode == 0, checked.stderr
+    receipt_path = out / "receipt.json"
+    receipt_path.write_text(json.dumps({**receipt, "compat_rule_source": "oracle"}))
+    assert "invalid compatibility-rule provenance" in cli(verify).stderr
+    receipt_path.write_text(json.dumps(receipt))
     mismatch = cli([*verify, "--k", "4"])
     assert mismatch.returncode == 2 and "configuration does not match" in mismatch.stderr
     for key in ("diagnostics", "metrics", "slates"):
@@ -614,6 +993,11 @@ def test_cli_synthetic_receipts_and_stored_results_reject_placeholders(cli, tmp_
     path.write_text(original)
     diag = json.loads(artifacts["diagnostics"].read_text())
     metric = pd.read_csv(artifacts["metrics"])
+    (train_table, strictness), = strictness_fits
+    assert receipt["compat_rule_source"] == diag["compat_rule_source"] == train_table.source == "train_text_interface"
+    assert diag["relation_definition"] == "section_7_4"
+    assert diag["leaf_strictness"]["median_threshold"] == strictness.threshold
+    assert {"pair_hard_interface_match", "strict_complement_leaf"} <= set(metric)
     assert len(metric) == receipt["n_slates"]
     assert cutoff and set(cutoff) == {3}
     assert "pie_contrasts" in artifacts
@@ -632,7 +1016,11 @@ def test_cli_synthetic_receipts_and_stored_results_reject_placeholders(cli, tmp_
         assert slots.groupby(["event_id", "arm"]).relation.nunique().eq(2).all()
         assert set(pd.read_csv(artifacts["summary"]).section) == {"slot"}
         assert set(pd.read_csv(artifacts["native_next_item_summary"]).section) == {"native_next_item"}
-        assert pd.read_csv(artifacts["parent_split"]).groupby("oracle_parent_asin").split.nunique().eq(1).all()
+        split = pd.read_csv(artifacts["parent_split"])
+        assert split.groupby("oracle_parent_asin").split.nunique().eq(1).all()
+        assert set(train_table.item_attributes) <= set(split.loc[split.split.eq("train"), "item_idx"])
+        assert train_table is not data.model.train_compat_table
+        assert diag["leaf_strictness"]["fit_cohort"] == "parent_disjoint_train_text"
         assert {"slot_pools", "summary", "native_next_item_summary"} <= artifacts.keys()
 
         def fail_staging(_args, stage, _preflight):
@@ -645,6 +1033,8 @@ def test_cli_synthetic_receipts_and_stored_results_reject_placeholders(cli, tmp_
         assert json.loads((out / "receipt.json").read_text()) == receipt
         assert not list(out.rglob("partial.csv"))
     else:
+        assert train_table is data.model.train_compat_table
+        assert diag["leaf_strictness"]["fit_cohort"] == "train_text"
         assert "native_next_item_summary" in artifacts and "deployment_contrasts" not in artifacts
         assert set(metric.section) == {"native_next_item"}
         assert set(metric.model) == {"hstu_atomic_next", "etegrec_next", "diger_frqud_fixed_next"}

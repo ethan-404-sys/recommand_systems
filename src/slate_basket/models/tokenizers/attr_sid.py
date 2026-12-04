@@ -122,15 +122,22 @@ def matched_attribute_salience_doses(items_model, train_attributes, *, max_token
 
     result = {r: [] for r in SALIENCE_DOSES}
     for text, block in _salience_inputs(items_model, train_attributes):
-        def variants(body, block=block):
+        def variants(body):
             return [_dose_text(body, block, r) for r in SALIENCE_DOSES]
 
         rendered = variants(text)
-        if not fits(rendered):
-            if not fits(variants("")):
-                raise ValueError("Maximum salience prefix alone exceeds the encoder budget")
+        if not fits([*rendered, *variants("")]):
             ends = [0, *(word.end() for word in re.finditer(r"\S+", text))]
-            lo, hi = 0, len(ends) - 1
+            # Keep the lexical prefix of the approved tags. Reserve at least
+            # one word of the shared body when it can fit on its own.
+            reserve = text[:ends[1]] if len(ends) > 1 else ""
+            if not fits([reserve]):
+                reserve = ""
+            while block and not (fits(variants("")) and fits(variants(reserve))):
+                block = block[:-1]
+            if not fits(variants("")):
+                raise ValueError("Encoder special tokens alone exceed the salience budget")
+            lo, hi = int(bool(reserve)), len(ends)
             while hi - lo > 1:
                 mid = (lo + hi) // 2
                 if fits(variants(text[:ends[mid]])):

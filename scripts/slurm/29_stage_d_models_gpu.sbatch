@@ -14,6 +14,7 @@ set -euo pipefail
 cd -- "${SLURM_SUBMIT_DIR:?Submit from the repository root}"
 source scripts/slurm/cluster_defaults.env
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export TOKENIZERS_PARALLELISM=false
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
 export OPENBLAS_NUM_THREADS="$OMP_NUM_THREADS" MKL_NUM_THREADS="$OMP_NUM_THREADS"
 stage_args=("$@" --mode cross_model --device cuda --threads "$OMP_NUM_THREADS")

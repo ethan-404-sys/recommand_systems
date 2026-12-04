@@ -1,5 +1,6 @@
 """Fast offline Stage C mechanism tests. All Amazon files are made under tmp_path."""
 
+import ast
 import csv
 import gzip
 import json
@@ -15,6 +16,7 @@ import pytest
 import torch
 from torch import nn
 
+from slate_basket.evaluation import compatibility
 from slate_basket.data.amazon_relational import (
     MODEL_COLUMNS,
     CompatibilityOracle,
@@ -31,8 +33,10 @@ from slate_basket.evaluation.compatibility import (
     CompatibilityGrader,
     FrozenDualTowerScorer,
     assess_stage_c_scientific_acceptance,
+    classify_next_item_relation,
     evaluate_r6a_cg_grid,
     fit_bridge_calibration,
+    fit_leaf_strictness_threshold,
     freeze_stage_c_pools,
     r6a_excluded_items,
     relation_difference_in_differences,
@@ -40,6 +44,7 @@ from slate_basket.evaluation.compatibility import (
     report_substitute_side,
     residual_quantization_mse_curve,
     score_stored_compatibility_slate,
+    strict_complement_leaf,
 )
 from slate_basket.evaluation.metrics import ndcg_at_k
 from slate_basket.methods.registry import METHOD_REGISTRY, STAGE_C_METHOD_REGISTRY, formal_methods
@@ -77,7 +82,7 @@ CATALOG = {
 ANCHOR, BODY, CASE, CABLE, BATTERY, MOUNT = CATALOG
 
 
-def inputs(folder, *, variant_ids=False, mixed=False, sentinel=False):
+def inputs(folder, *, variant_ids=False, mixed=False, sentinel=False, camera=False):
     folder.mkdir()
     m18, r18, m23, r23 = (folder / name for name in ("meta.json.gz", "reviews.json.gz", "meta.jsonl", "ratings.csv.gz"))
     with gzip.open(m18, "wt") as f18, m23.open("w") as f23:
@@ -88,9 +93,13 @@ def inputs(folder, *, variant_ids=False, mixed=False, sentinel=False):
                 legacy["also_view"] = [BODY if not sentinel else MOUNT]
                 legacy["related"] = {"also_bought": ["LEGACY_CASE" if variant_ids else CASE]} if not sentinel else {}
                 legacy["bought_together"] = [CABLE] if not sentinel else [BATTERY]
-            f18.write(repr(legacy) + "\n")
             modern = {"parent_asin": asin, "categories": [leaf], "title": title,
                       "bullet_points": ["lightweight", "kit"], "description": "sample catalog", "price": 14.0}
+            if camera:
+                # Keep the explicit leaf stable while exercising both category path formats.
+                legacy.update(leaf_category=leaf, category=[["Electronics", "Camera &amp; Photo", leaf]])
+                modern.update(leaf_category=leaf, categories=["Electronics > Camera & Photo", leaf])
+            f18.write(repr(legacy) + "\n")
             if asin == CASE and variant_ids:
                 modern["child_asins"] = ["LEGACY_CASE", "ANOTHER_CASE"] if mixed else ["LEGACY_CASE"]
             if asin in (ANCHOR, BODY, CASE, MOUNT):
@@ -232,6 +241,124 @@ def test_complement_volume_cannot_substitute_for_child_variant_evidence(tmp_path
     assert audit["n_parents_with_child_ids_and_interface_evidence"] == 0
     assert audit["mixed_parent_gate_passed"] is None
     assert audit["scientific_gate_passed"] is not True
+
+
+def test_section_74_classifier_is_shared_and_same_leaf_also_buy_fails_both_audits(tmp_path):
+    files = inputs(tmp_path / "wrong_relation")
+    meta18, reviews, meta23, _ = files
+    with gzip.open(meta18, "rt") as stream:
+        rows = [ast.literal_eval(line) for line in stream]
+    rows[0].pop("also_view")
+    rows[0]["also_buy"] = [BODY, CASE, CABLE]
+    with gzip.open(meta18, "wt") as stream:
+        stream.writelines(json.dumps(row) + "\n" for row in rows)
+    rows = [json.loads(line) for line in meta23.read_text().splitlines()]
+    for row in rows:
+        if row["parent_asin"] in {ANCHOR, BODY}:
+            row["variants"] = [{"asin": f"{row['parent_asin']}_VAR{v}", "details": {"Lens Mount": "Nikon Z"}}
+                               for v in range(2)]
+    meta23.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with gzip.open(reviews, "wt") as stream:
+        for user in range(2000):
+            for t, item in enumerate((CASE, ANCHOR, BODY), 1):
+                stream.write(json.dumps(dict(reviewerID=str(user), asin=item, unixReviewTime=t)) + "\n")
+    policy = {"accessory_leaves_by_anchor_leaf": {"body": ["case", "cable"]}}
+    data = load_amazon_relational(*files, **policy)
+    report = audit_amazon_cross_version_join(data)
+    assert report == audit_amazon_cross_version_files(*files, **policy)
+    assert report["n_test_events"] == 2000 and report["n_qualified_leaves"] == 1
+    assert report["n_complement_test_events"] == 0
+    assert report["complement_gate_passed"] is report["scientific_gate_passed"] is False
+    ids = data.items_model.set_index("asin").item_idx
+    oracle = data.compatibility_oracle
+    leaves = data.items_model.set_index("item_idx").leaf_category.to_dict()
+    accessory = data.model.complement_leaves_by_leaf
+    a, b, c, d = map(ids.get, (ANCHOR, BODY, CASE, CABLE))
+    assert oracle.relation(a, b) == "complement" and oracle.specs_for(a) and oracle.specs_for(b)
+    assert [classify_next_item_relation(a, i, oracle, leaves, accessory) for i in (b, c, d)] == [
+        "other", "complement", "other"]
+    assert classify_next_item_relation(a, c, oracle, leaves, {}) == "other"
+    dual = CompatibilityOracle(oracle.metadata, frozenset({(a, b), (a, c)}), oracle.complement_edges,
+                               specs_by_item=dict(oracle.specs_by_item), spec_columns=oracle.spec_columns)
+    assert dual.relation(a, b) == dual.relation(a, c) == "ambiguous"
+    assert classify_next_item_relation(a, b, dual, leaves, accessory) == "substitute"
+    assert classify_next_item_relation(a, c, dual, leaves, accessory) == "complement"
+
+
+def test_sparse_oracle_storage_and_dense_lookup_round_trip(tmp_path):
+    data = load_amazon_relational(*inputs(tmp_path / "sparse"))
+    oracle = data.compatibility_oracle
+    ids = data.items_model.set_index("asin").item_idx
+    assert set(oracle.specs_by_item) == {ids[a] for a in (ANCHOR, BODY, CASE, MOUNT)}
+    assert oracle.specs_for(ids[CABLE]) is oracle.specs_for(ids[BATTERY])
+    audit_amazon_cross_version_join(data)
+    grader = CompatibilityGrader(oracle)
+    assert grader.grade(ids[ANCHOR], ids[CABLE]).grade == "unknown"
+    assert "items" not in vars(oracle) and not any(c.startswith("spec__") for c in oracle.metadata)
+    rows = list(oracle.item_records())
+    assert "spec__mount" not in rows[ids[CABLE]] and rows[ids[ANCHOR]]["spec__mount"]
+    restored = CompatibilityOracle.from_item_records(iter(rows), oracle.substitute_edges, oracle.complement_edges)
+    pd.testing.assert_frame_equal(oracle.items, restored.items)
+    assert oracle.items.loc[ids[CABLE], "spec__mount"] == frozenset()
+
+
+@pytest.mark.parametrize("source", ["2018", "2023"])
+def test_camera_department_filters_before_specs_joins_and_temporal_split(tmp_path, source):
+    files = inputs(tmp_path / "department", camera=True)
+    meta18, reviews, meta23, ratings = files
+    kwargs = {"department": "Camera & Photo", "interaction_source": source}
+    baseline = load_amazon_relational(*files, **kwargs)
+    with gzip.open(meta18, "at") as stream:
+        stream.write(json.dumps({"asin": "OUTSIDE", "category": ["Camera & Photo Gear"],
+                                 "also_buy": [ANCHOR]}) + "\n")
+    with meta23.open("a") as stream:
+        stream.write(json.dumps({"parent_asin": "OUTSIDE", "leaf_category": "Camera & Photo Gear",
+                                 "details": "{bad unscoped spec"}) + "\n")
+    with gzip.open(reviews, "at") as stream:
+        stream.write(json.dumps(dict(reviewerID="u0", asin="OUTSIDE", unixReviewTime=99)) + "\n")
+    with gzip.open(ratings, "at") as stream:
+        stream.write("u0,OUTSIDE,OUTSIDE,999999\n")
+    data = load_amazon_relational(*files, **kwargs)
+    assert data.department == "Camera & Photo"
+    pd.testing.assert_frame_equal(data.items_model, baseline.items_model)
+    assert data.model.train_sequences == baseline.model.train_sequences
+    assert data.validation == baseline.validation and data.test == baseline.test
+    assert data.compatibility_oracle.complement_edges == baseline.compatibility_oracle.complement_edges
+    audit = audit_amazon_cross_version_join(data)
+    assert audit == audit_amazon_cross_version_files(*files, **kwargs)
+    assert (audit["department"], audit["n_items"], audit["n_test_events"], audit["n_joined"]) == (
+        "Camera & Photo", 6, 10, 6)
+    leaves = data.items_model.set_index("item_idx").leaf_category.to_dict()
+    pools = freeze_stage_c_pools(leaves, data.model.complement_leaves_by_leaf, {}, pool_size=20)
+    assert set(pools.native) == set(data.items_model.item_idx) == set(range(6))
+
+
+@pytest.mark.parametrize("source", ["2018", "2023"])
+def test_camera_department_selects_leaf_only_from_matching_paths(tmp_path, source):
+    files = inputs(tmp_path / "multiple_paths", camera=True)
+    camera = ["Camera &amp; Photo", "Adapters"]
+    computers = ["Electronics", "Computers", "Adapters"]
+    for path, id_key, category_key, opener in ((files[0], "asin", "category", gzip.open),
+                                               (files[2], "parent_asin", "categories", open)):
+        with opener(path, "at") as stream:
+            for asin, direct in (("DUAL", None), ("STABLE", "Adapters"), ("STALE_PATH", " > ".join(computers)),
+                                 ("STALE_LEAF", "Computers"), ("ANCESTOR", "Camera & Photo")):
+                record = {id_key: asin, category_key: [camera, computers]}
+                if direct is not None:
+                    record["leaf_category"] = direct
+                stream.write(json.dumps(record) + "\n")
+
+    scoped = load_amazon_relational(*files, interaction_source=source, department="Camera & Photo")
+    expected = {asin: "Camera & Photo > Adapters" for asin in ("DUAL", "STALE_PATH", "STALE_LEAF", "ANCESTOR")}
+    expected["STABLE"] = "Adapters"
+    assert scoped.items_model.set_index("asin").leaf_category.loc[list(expected)].to_dict() == expected
+    assert set(scoped.compatibility_oracle.metadata.leaf_category) == set(scoped.items_model.leaf_category)
+    audit = audit_amazon_cross_version_join(scoped)
+    assert audit == audit_amazon_cross_version_files(*files, interaction_source=source, department="Camera & Photo")
+    assert {row["leaf_category"]: row["n_items"] for row in audit["leaves"]}["Camera & Photo > Adapters"] == 4
+    unscoped = load_amazon_relational(*files, interaction_source=source).items_model.set_index("asin").leaf_category
+    assert unscoped["DUAL"] == unscoped["STALE_PATH"] == "Electronics > Computers > Adapters"
+    assert unscoped["STABLE"] == "Adapters" and unscoped["STALE_LEAF"] == "Computers"
 
 
 def test_one_evidenced_parent_cannot_qualify_a_ten_parent_leaf(tmp_path):
@@ -504,10 +631,38 @@ def test_accessory_registration_bypasses_train_support_but_proxy_requires_repeti
     assert "cross_leaf_cooc_coverage_proxy" not in metrics
 
 
+def test_leaf_strictness_is_train_only_and_not_pair_hard_interface_matching():
+    leaves = dict(enumerate(("body", "tight", "tight", "tight", "loose", "tied", "tied", "tight", "unknown")))
+    items = pd.DataFrame({"item_idx": list(leaves), "leaf_category": list(leaves.values()),
+                          "title": ["USB-C", "USB-A", "USB-A", "USB-C", "USB-C", "USB-A", "USB-C", "USB-C", "plain"]})
+    accessory = {"body": ("tight", "loose", "tied", "unknown")}
+    train = {"u": (0, 1, 2, 3, 4, 5, 6, 8)}
+    table, _ = fit_train_compatibility(items, train, accessory_leaves_by_anchor_leaf=accessory)
+    fit = fit_leaf_strictness_threshold(table, leaves, accessory)
+    assert table.source == "train_text_interface" and 7 not in table.item_attributes
+    assert fit.threshold == .5 and fit.strictness_by_leaf == {"tight": 2 / 3, "loose": 0., "tied": .5}
+    assert fit.known_pairs_by_leaf == {"tight": 3, "loose": 1, "tied": 2}
+    items.loc[7, ["title", "leaf_category"]] = ["USB-A", "loose"]
+    changed_table, _ = fit_train_compatibility(items, train, accessory_leaves_by_anchor_leaf=accessory)
+    assert fit == fit_leaf_strictness_threshold(changed_table, dict(zip(items.item_idx, items.leaf_category)), accessory)
+    gold = CompatibilityOracle(pd.DataFrame({"item_idx": [0, 1, 4], "mixed_parent": [False] * 3,
+                                             "spec__connector": [["usbc"], ["usba"], ["usbc"]]}),
+                               frozenset(), frozenset({(0, 1), (0, 4)}))
+    grader = CompatibilityGrader(gold)
+    assert strict_complement_leaf("complement", "tight", fit) is True
+    assert not grader.pair_hard_interface_match(0, 1, "complement", leaves)
+    assert strict_complement_leaf("complement", "loose", fit) is False
+    assert grader.pair_hard_interface_match(0, 4, "complement", leaves)
+    assert strict_complement_leaf("complement", "tied", fit) is True
+    assert strict_complement_leaf("complement", "unknown", fit) is None
+    assert strict_complement_leaf("substitute", "tight", fit) is False
+
+
 def _acceptance_rows():
     return [
         {"model": model, "user_id": user, "relation": relation, "pool": pool,
-         "strict_complement": relation == "complement", "target_in_pool": True, "arm": arm, "ndcg_at_k": 1.,
+         "strict_complement_leaf": relation == "complement", "pair_hard_interface_match": False,
+         "target_in_pool": True, "arm": arm, "ndcg_at_k": 1.,
          "fill_at_k": 1., "incompat_at_k": 0. if arm.startswith("R6a") else .2}
         for model in ("sasrec_next", "tiger_next")
         for pool in ("accessory_bridge", "native_next_item")
@@ -529,7 +684,7 @@ def test_scientific_acceptance_keeps_negative_and_unestimable_executions():
     assert accept(rows) == dict(h1a_estimable=True, r6a_reduces_incompat=True, r6a_preserves_fill=True,
                                 r6a_preserves_substitutes=True, passed=True, exploratory_only=False,
                                 exploratory_reasons=[])
-    no_strict = accept([dict(r, strict_complement=False) for r in rows])
+    no_strict = accept([dict(r, strict_complement_leaf=False) for r in rows])
     assert no_strict["h1a_estimable"] is False and no_strict["passed"] is None
     no_sub = accept([r for r in rows if r["relation"] != "substitute"])
     assert no_sub["r6a_preserves_substitutes"] is None and no_sub["passed"] is None
@@ -549,14 +704,14 @@ def test_scientific_acceptance_keeps_negative_and_unestimable_executions():
     assert regression["r6a_preserves_substitutes"] is False and regression["passed"] is False
 
 
-@pytest.mark.parametrize("zero_stratum", ["substitute", "complement", "strict_complement"])
+@pytest.mark.parametrize("zero_stratum", ["substitute", "complement", "strict_complement_leaf"])
 def test_h1a_requires_reachable_targets_in_every_stratum(zero_stratum):
     rows = _acceptance_rows()
-    if zero_stratum == "strict_complement":
+    if zero_stratum == "strict_complement_leaf":
         # Non-strict complement support cannot stand in for the strict group.
-        rows += [dict(r, user_id="other_complement", strict_complement=False) for r in rows if r["user_id"] == "C"]
+        rows += [dict(r, user_id="other_complement", strict_complement_leaf=False) for r in rows if r["user_id"] == "C"]
     rows = [dict(r, target_in_pool=False, ndcg_at_k=0.) if (
-        r["strict_complement"] if zero_stratum == "strict_complement" else r["relation"] == zero_stratum
+        r["strict_complement_leaf"] if zero_stratum == "strict_complement_leaf" else r["relation"] == zero_stratum
     ) else r for r in rows]
     result = _accept_rows(rows)
     assert result["exploratory_only"] is False
@@ -635,6 +790,29 @@ def test_bridge_uses_identical_scores_and_keeps_unknown_and_substitutes():
     assert empty["R6a-only"].slate == empty["R6a+CG"].slate == ()
 
 
+def test_bridge_times_construction_of_the_mask_separately_in_both_r6a_arms(monkeypatch):
+    clock = [0.0]
+    calls = []
+    mask = compatibility.r6a_excluded_items
+
+    def timed_mask(*args):
+        calls.append(clock[0])
+        clock[0] += .037
+        return mask(*args)
+
+    monkeypatch.setattr(compatibility, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(compatibility, "r6a_excluded_items", timed_mask)
+    focal = pd.DataFrame({"user_id": ["a"], "split": "val", "val_role": "calibration",
+                          "n_observed": [0], "n_target": [1]})
+    cal, _ = fit_bridge_calibration(focal, [[0., 1.]], [[0, 1]])
+    arms = evaluate_r6a_cg_grid(0, [1, 2], [1., 0.], cal, {0: "body", 1: "case", 2: "case"},
+                                {"body": ["case"]}, {(0, 1): False}, k=1)
+    assert calls == pytest.approx([0., .037])
+    assert {name: result.latency_ms for name, result in arms.items()} == pytest.approx(
+        {"Top-K": 0., "CG-only": 0., "R6a-only": 37., "R6a+CG": 37.})
+    assert arms["Top-K"].slate == (1,) and arms["R6a-only"].slate == arms["R6a+CG"].slate == (2,)
+
+
 def test_did_pairs_users_and_retains_undefined_contrast():
     rows = [
         {"user_id": u, "relation": r, "model": m, "atomic_ref": ref}
@@ -659,14 +837,16 @@ def test_native_h1a_and_accessory_bridge_are_distinct_and_report_their_denominat
         for i, m in enumerate((["z"], ["z"], ["z"], ["z"], []))
     ]), frozenset(), frozenset())
     grader = CompatibilityGrader(oracle)
-    assert grader.is_strict_complement(0, 2, "complement", leaves)
+    assert grader.pair_hard_interface_match(0, 2, "complement", leaves)
+    assert grader.is_strict_complement(0, 2, "complement", leaves)  # legacy pair API
     assert not grader.is_strict_complement(0, 1, "complement", leaves)
     assert not grader.is_strict_complement(0, 3, "complement", leaves)
     assert not grader.is_strict_complement(0, 4, "complement", leaves)
     assert not grader.is_strict_complement(0, 2, "ambiguous", leaves)
     native = [
         {"model": model, "user_id": user, "pool": "native_next_item", "arm": "Top-K", "relation": relation,
-         "strict_complement": strict, "target_in_pool": reachable, "ndcg_at_k": score}
+         "strict_complement_leaf": strict, "pair_hard_interface_match": user == "d",
+         "target_in_pool": reachable, "ndcg_at_k": score}
         for model, scores in [("sasrec_next", [1, 0, .5]), ("tiger_next", [.5, 0, 1])]
         for (user, relation, strict, reachable), score in zip(
             [("s", "substitute", False, True), ("c", "complement", True, False),
@@ -675,9 +855,10 @@ def test_native_h1a_and_accessory_bridge_are_distinct_and_report_their_denominat
     h1a = report_h1a_native(native, n_resamples=30)
     strata = {r["group"]: r for r in h1a["groups"] if r["model"] == "tiger_next"}
     assert strata["complement"]["n_events"] == 2 and strata["complement"]["target_in_pool_rate"] == .5
-    assert strata["strict_complement"]["n_events"] == 1 and strata["strict_complement"]["target_in_pool_rate"] == 0
+    assert strata["strict_complement_leaf"]["n_events"] == 1 and strata["strict_complement_leaf"]["target_in_pool_rate"] == 0
+    assert strata["pair_hard_interface_match"]["n_events"] == 1 and strata["pair_hard_interface_match"]["target_in_pool_rate"] == 1
     assert h1a["did_ndcg"]["tiger_next/complement_vs_substitute"]["did"] == pytest.approx(.75)
-    assert h1a["did_ndcg"]["tiger_next/strict_complement_vs_substitute"]["did"] == pytest.approx(.5)
+    assert h1a["did_ndcg"]["tiger_next/strict_complement_leaf_vs_substitute"]["did"] == pytest.approx(.5)
     extra = [dict(row, arm=arm, ndcg_at_k=delta) for row in native if row["relation"] == "substitute"
              for arm, delta in [("R6a-only", .5), ("CG-only", .1), ("R6a+CG", .8)]]
     side = {(r["model"], r["arm"]): r for r in report_substitute_side(native + extra, n_resamples=30)}
@@ -833,32 +1014,45 @@ def _raw_args(files):
     return [x for flag, file in zip(flags, files, strict=True) for x in (flag, str(file))]
 
 
-def _cli(argv, *, expected=0):
-    script = Path(__file__).resolve().parents[1] / "scripts" / "27_stage_c_amazon_relational.py"
+def _cli(argv, *, expected=0, entrypoint="27_stage_c_amazon_relational.py"):
+    script = Path(__file__).resolve().parents[1] / "scripts" / entrypoint
     result = subprocess.run([sys.executable, "-B", str(script), *argv], capture_output=True, text=True, check=False)
     assert result.returncode == expected, result.stdout + result.stderr
     return result
+
+
+def test_eval_bridge_rejects_singleton_batch_before_preflight(tmp_path):
+    out = tmp_path / "never_create"
+    result = _cli(["--mode", "eval_bridge", "--synthetic", "--out-dir", str(out),
+                   "--prepared", str(tmp_path / "missing"), "--batch-size", "1"], expected=2)
+    assert "eval_bridge requires --batch-size >= 2" in result.stderr and not out.exists()
 
 
 def test_registry_and_both_cli_modes(tmp_path):
     assert len(METHOD_REGISTRY) == 20 and len(formal_methods()) == 18
     assert "TIGER-Set" in METHOD_REGISTRY and not (STAGE_C_METHOD_REGISTRY.keys() & METHOD_REGISTRY.keys())
     assert set(STAGE_C_METHOD_REGISTRY) == {"sasrec_next", "tiger_next", "letter_tiger_next"}
-    files = inputs(tmp_path / "input", variant_ids=True)
+    files = inputs(tmp_path / "input", variant_ids=True, camera=True)
     reviews = files[1]
     with gzip.open(reviews, "rt") as src:
         rows = [json.loads(line) for line in src]
     for row in rows:
         if row["reviewerID"] == "u0" and row["unixReviewTime"] == 3:
             row["unixReviewTime"] = 2
+        if row["reviewerID"] == "u1" and row["unixReviewTime"] == 10:
+            row["asin"] = CABLE  # raw complement edge, but no target structured spec
     with gzip.open(reviews, "wt") as dst:
         dst.writelines(json.dumps(row) + "\n" for row in rows)
     raw = _raw_args(files)
     audit = tmp_path / "audit"
-    argv = ["--mode", "audit_join", "--out-dir", str(audit), "--synthetic", "--export-prepared", *raw]
+    argv = ["--mode", "audit_join", "--out-dir", str(audit), "--synthetic", "--export-prepared",
+            "--department", "Camera & Photo", *raw]
     assert "STAGE_C_AUDIT_JOIN_OK" in _cli(argv).stdout
     rec, audit_files = _receipt(audit)
     assert rec["n_complement_test_events"] == 5 and audit_files["leaf_audit"].is_file()
+    assert rec["department"] == "Camera & Photo" and rec["compat_rule_source"] == "train_text_interface"
+    oracle_rows = [json.loads(line) for line in (audit_files["prepared"] / "oracle_items.jsonl").read_text().splitlines()]
+    assert sum(any(c.startswith("spec__") for c in row) for row in oracle_rows) == 4
     train_record = next(json.loads(line) for line in (audit_files["prepared"] / "train.jsonl").read_text().splitlines()
                         if json.loads(line)["user_id"] == "u0")
     assert train_record["group_sizes"] == [1, 2, 1, 1, 1, 1, 1]
@@ -872,6 +1066,7 @@ def test_registry_and_both_cli_modes(tmp_path):
     bridge = tmp_path / "bridge"
     eval_argv = ["--mode", "eval_bridge", "--synthetic", "--out-dir", str(bridge),
                  "--prepared", str(audit_files["prepared"]), "--k", "3", "--allow-synthetic-unverified"]
+    assert "requested department" in _cli([*eval_argv, "--department", "Tools"], expected=2).stderr
     assert "STAGE_C_EVAL_BRIDGE_OK" in _cli(eval_argv).stdout
     rec, artifacts = _receipt(bridge)
     assert rec["stored_slate_contract"] == "passed" and rec["n_stored_slates"] == 240
@@ -882,15 +1077,27 @@ def test_registry_and_both_cli_modes(tmp_path):
     assert rec["coverage_metric"] == "cross_leaf_cooc_coverage_proxy"
     assert rec["accessory_leaf_source"] == "train_cross_leaf_cooc" and rec["min_train_cooc_count"] == 2
     assert rec["n_users_excluded_timestamp_tie"] == 0 and rec["allow_cross_period_text"] is False
+    assert rec["department"] == "Camera & Photo" and rec["compat_rule_source"] == "train_text_interface"
     results = json.loads(artifacts["summary"].read_text())
     assert results["exploratory_only"] == rec["exploratory_only"]
     assert results["scientific_acceptance"] == rec["scientific_acceptance"]
     assert "cross_leaf_cooc_coverage_proxy" in results["summary"][0]
     assert "recommended_accessory_leaf_coverage_at_k" not in results["summary"][0]
     assert len(results["summary"]) == 12 and len(results["substitute_side_native_control"]) == 9
+    assert results["department"] == rec["department"] and results["compat_rule_source"] == rec["compat_rule_source"]
+    with artifacts["metrics"].open() as stream:
+        metrics = list(csv.DictReader(stream))
+    for row in results["summary"]:
+        times = [float(m["latency_ms"]) for m in metrics if m["pool"] == "accessory_bridge"
+                 and (m["model"], m["arm"]) == (row["model"], row["arm"])]
+        assert len(times) == 10 and min(times) >= 0
+        assert [row["latency_p50_ms"], row["latency_p95_ms"]] == pytest.approx(np.percentile(times, [50, 95]))
     h1a = json.loads(artifacts["h1a"].read_text())
     assert len(h1a["did_ndcg"]) == 4
-    assert [r["n_events"] for r in h1a["groups"] if r["group"] == "strict_complement"] == [5, 5, 5]
+    for group, count in (("substitute", 4), ("complement", 5), ("other", 1), ("strict_complement_leaf", 5),
+                         ("pair_hard_interface_match", 5)):
+        assert [r["n_events"] for r in h1a["groups"] if r["group"] == group] == [count] * 3
+    assert h1a["relation_definition"] == "section_7_4" and h1a["leaf_strictness"]["source"] == "train_text_interface"
     assert artifacts["summary_csv"].is_file()
     assert "use --overwrite" in _cli(eval_argv, expected=2).stderr
     old_bridge = (bridge / "receipt.json").read_bytes()
@@ -899,8 +1106,8 @@ def test_registry_and_both_cli_modes(tmp_path):
     assert (bridge / "receipt.json").read_bytes() == old_bridge
 
 
-def test_eval_preflight_rejects_missing_mismatched_and_modified_cohorts(tmp_path):
-    files = inputs(tmp_path / "admissible")
+def _passed_audit(tmp_path, department=None):
+    files = inputs(tmp_path / "admissible", camera=department is not None)
     _, reviews, meta, _ = files
     rows = [json.loads(line) for line in meta.read_text().splitlines()]
     for row in rows:
@@ -922,10 +1129,17 @@ def test_eval_preflight_rejects_missing_mismatched_and_modified_cohorts(tmp_path
     registered.write_text(json.dumps({"body": ["case"], "cable": ["body"]}))
     argv = ["--mode", "audit_join", "--synthetic", "--export-prepared", "--out-dir", str(audit_out),
             "--accessory-leaves-by-anchor-leaf", str(registered), *_raw_args(files)]
+    if department is not None:
+        argv += ["--department", department]
     _cli(argv)
     passed, artifacts = _receipt(audit_out)
-    prepared = artifacts["prepared"]
-    assert passed["scientific_gate_passed"] is True and passed["qualified_anchor_leaves"] == ["body"]
+    assert passed["scientific_gate_passed"] is True and passed["department"] == department
+    return argv, passed, artifacts["prepared"], audit_out
+
+
+def test_eval_preflight_rejects_missing_mismatched_and_modified_cohorts(tmp_path):
+    argv, passed, prepared, audit_out = _passed_audit(tmp_path)
+    assert passed["qualified_anchor_leaves"] == ["body"]
     assert passed["n_users_excluded_timestamp_tie"] == 1
     assert passed["coverage_metric"] == "recommended_accessory_leaf_coverage_at_k"
     assert json.loads((prepared / "cohort.json").read_text())["accessory_leaves_by_anchor_leaf"] == {
@@ -949,6 +1163,22 @@ def test_eval_preflight_rejects_missing_mismatched_and_modified_cohorts(tmp_path
     assert "only for synthetic CPU" in _cli(
         [*eval_argv, "--device", "cuda", "--allow-synthetic-unverified"], expected=2).stderr
     assert not list(out.iterdir())  # only the matched preflight reached directory setup
+
+
+@pytest.mark.parametrize(("department", "wrong_claim"), [(None, "Camera & Photo"), ("Camera & Photo", None)])
+def test_stage_c_and_d_preflight_reject_wrong_receipt_department_without_cli_scope(tmp_path, department, wrong_claim):
+    _, passed, prepared, _ = _passed_audit(tmp_path, department)
+    cohort = prepared / "cohort.json"
+    assert json.loads(cohort.read_text())["department"] == department
+    receipt = prepared.parent / "receipt.json"
+    assert json.loads(receipt.read_text())["prepared_manifest"] == passed["prepared_manifest"]
+    receipt.write_text(json.dumps(dict(passed, department=wrong_claim)))  # prepared files and manifest are unchanged
+    for mode, script in (("eval_bridge", "27_stage_c_amazon_relational.py"), ("ladder", "29_stage_d_genrec_and_ladder.py")):
+        out = tmp_path / mode
+        result = _cli(["--mode", mode, "--synthetic", "--prepared", str(prepared), "--out-dir", str(out)],
+                      expected=2, entrypoint=script)
+        assert "Audit receipt department does not match the prepared cohort" in result.stderr
+        assert not out.exists()
 
 
 @pytest.mark.parametrize(("case", "bad_text"), [

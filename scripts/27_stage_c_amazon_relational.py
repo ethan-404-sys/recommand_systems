@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 DATASET = "amazon_relational"
 PROTOCOL_PREFIX = "stage_c_amazon_relational/"
-PROTOCOL = PROTOCOL_PREFIX + "v4"
+PROTOCOL = PROTOCOL_PREFIX + "v5"
 PREPARED_FILES = frozenset({"items_model.jsonl", "oracle_items.jsonl", "train.jsonl", "val.jsonl", "test.jsonl",
                             "substitute.jsonl", "complement.jsonl", "cohort.json"})
 
@@ -71,6 +71,7 @@ def _prepared_manifest(path):
 
 
 def _verify_audit(args):
+    department = getattr(args, "department", None)
     if args.allow_synthetic_unverified:
         if args.prepared:
             provenance = args.prepared.parent / "receipt.json"
@@ -102,14 +103,22 @@ def _verify_audit(args):
             or receipt.get("seed") != args.seed or receipt.get("interaction_source") != args.interaction_source
             or receipt.get("allow_cross_period_text") is not args.allow_cross_period_text
             or receipt.get("synthetic") is not args.synthetic):
-        raise ValueError("audit_join receipt does not match the prepared cohort, interaction source, text policy, seed or mode")
+        raise ValueError("audit_join receipt does not match the prepared cohort, department, source, text policy, seed or mode")
     manifest = _prepared_manifest(path)
     if manifest != receipt.get("prepared_manifest"):
         raise ValueError("Prepared cohort payloads changed since the audit")
+    prepared_policy = _strict_object(path / "cohort.json")
+    prepared_department = prepared_policy.get("department")
+    if ("department" not in receipt or "department" not in prepared_policy
+            or (prepared_department is not None and (not isinstance(prepared_department, str) or not prepared_department.strip()))
+            or receipt["department"] != prepared_department
+            or (department is not None and department != prepared_department)):
+        raise ValueError("Audit receipt department does not match the prepared cohort or requested department")
     leaves = receipt.get("qualified_anchor_leaves")
     if not isinstance(leaves, list) or not leaves or any(not isinstance(leaf, str) or not leaf for leaf in leaves):
         raise ValueError("Passed audit_join receipt has no qualified anchor leaves")
-    return {"scientific_gate_verified": True, "audit_cohort": cohort, "audit_receipt": str(receipt_path)}, set(leaves), manifest
+    return {"scientific_gate_verified": True, "audit_cohort": cohort, "audit_receipt": str(receipt_path),
+            "department": prepared_department}, set(leaves), manifest
 
 
 def _json(path, data):
@@ -152,10 +161,12 @@ def _export_prepared(stage, data, policy):
     path.mkdir()
     _json(path / "cohort.json", {**policy, "interaction_source": data.interaction_source,
                                 "allow_cross_period_text": data.allow_cross_period_text,
+                                "department": data.department,
                                 "n_users_excluded_timestamp_tie": data.n_users_excluded_timestamp_tie})
-    for filename, df in (("items_model.jsonl", data.items_model), ("oracle_items.jsonl", data.compatibility_oracle.items)):
-        _jsonl_write(path / filename, (dict(zip(df.columns, row, strict=True))
-                                     for row in df.astype(object).where(df.notna(), None).itertuples(index=False, name=None)))
+    items = data.items_model.astype(object).where(data.items_model.notna(), None)
+    _jsonl_write(path / "items_model.jsonl", (dict(zip(items.columns, row, strict=True))
+                                            for row in items.itertuples(index=False, name=None)))
+    _jsonl_write(path / "oracle_items.jsonl", data.compatibility_oracle.item_records())
     group_sizes = data.model.train_group_sizes or {}
     _jsonl_write(path / "train.jsonl", ({"user_id": u, "history": h, "group_sizes": group_sizes.get(u)}
                                        for u, h in data.model.train_sequences.items()))
@@ -176,6 +187,7 @@ def _load_prepared(args):
         CompatibilityOracle,
         NextItemEvent,
         fit_train_compatibility,
+        normalize_department,
         validate_accessory_leaves,
     )
     from slate_basket.models.l5_llm.semantic_ids import strict_amazon_item_texts
@@ -184,13 +196,16 @@ def _load_prepared(args):
     cohort = _strict_object(path / "cohort.json")
     tie_count = cohort.get("n_users_excluded_timestamp_tie")
     minimum = cohort.get("min_train_cooc_count")
+    department = normalize_department(cohort.get("department"))
+    requested = getattr(args, "department", None)
     accessory_map = validate_accessory_leaves(cohort.get("accessory_leaves_by_anchor_leaf"))
     if (cohort.get("interaction_source") != args.interaction_source
             or cohort.get("allow_cross_period_text") is not args.allow_cross_period_text
+            or (requested is not None and requested != department)
             or type(tie_count) is not int or tie_count < 0
             or (args.accessory_leaves is not None and args.accessory_leaves != accessory_map)
             or (args.min_train_cooc_count is not None and args.min_train_cooc_count != minimum)):
-        raise ValueError("Prepared cohort does not match the requested period, text or frozen accessory policy")
+        raise ValueError("Prepared cohort does not match the requested department, period, text or frozen accessory policy")
     items = pd.DataFrame.from_records(_jsonl_read(path / "items_model.jsonl"))
     if set(items.columns) != set(MODEL_COLUMNS) or items.empty:
         raise ValueError("Prepared items_model violates the physical Stage C catalog allowlist")
@@ -210,9 +225,9 @@ def _load_prepared(args):
                                             min_train_cooc_count=minimum)
     policy = _accessory_policy(accessory_map, minimum)
     model = AmazonModelData(items, train, compat, leaves, policy["accessory_leaf_source"], minimum, group_sizes)
-    oracle = CompatibilityOracle(pd.DataFrame.from_records(_jsonl_read(path / "oracle_items.jsonl")),
-                                 frozenset(map(tuple, _jsonl_read(path / "substitute.jsonl"))),
-                                 frozenset(map(tuple, _jsonl_read(path / "complement.jsonl"))))
+    oracle = CompatibilityOracle.from_item_records(_jsonl_read(path / "oracle_items.jsonl"),
+                                                   frozenset(map(tuple, _jsonl_read(path / "substitute.jsonl"))),
+                                                   frozenset(map(tuple, _jsonl_read(path / "complement.jsonl"))))
 
     def events(split):
         rows = list(_jsonl_read(path / f"{split}.jsonl"))
@@ -235,7 +250,8 @@ def _load_prepared(args):
     val_by_user = {e.user_id: e for e in val}
     if any(e.user_id in val_by_user and e.history[-1] != val_by_user[e.user_id].target_item for e in test):
         raise ValueError("Prepared test history does not end at the earlier validation item")
-    return AmazonRelationalData(model, oracle, val, test, args.interaction_source, args.allow_cross_period_text, tie_count)
+    return AmazonRelationalData(model, oracle, val, test, args.interaction_source, args.allow_cross_period_text,
+                                tie_count, department)
 
 
 def _accessory_policy(mapping, minimum):
@@ -246,21 +262,29 @@ def _accessory_policy(mapping, minimum):
 
 
 def _run_audit(args, stage):
-    from slate_basket.data.amazon_relational import audit_amazon_cross_version_files, audit_amazon_cross_version_join
+    from slate_basket.data.amazon_relational import (
+        TRAIN_COMPAT_RULE_SOURCE,
+        audit_amazon_cross_version_files,
+        audit_amazon_cross_version_join,
+    )
 
     policy = _accessory_policy(args.accessory_leaves, args.min_train_cooc_count or 2)
+    policy["compat_rule_source"] = TRAIN_COMPAT_RULE_SOURCE
     if args.export_prepared:
         data = _raw_inputs(args)
         audit = audit_amazon_cross_version_join(data)
     else:
         audit = audit_amazon_cross_version_files(
             args.meta_2018, args.reviews_2018, args.meta_2023, args.ratings_2023, scratch_dir=args.scratch_dir,
-            interaction_source=args.interaction_source, allow_cross_period_text=args.allow_cross_period_text)
+            interaction_source=args.interaction_source, allow_cross_period_text=args.allow_cross_period_text,
+            accessory_leaves_by_anchor_leaf=args.accessory_leaves, min_train_cooc_count=args.min_train_cooc_count or 2,
+            department=args.department)
     _json(stage / "audit.json", {**audit, **policy})
     _csv(stage / "audit.csv", audit["leaves"], list(audit["leaves"][0]) if audit["leaves"] else ["leaf_category"])
     files = {"audit": "audit.json", "leaf_audit": "audit.csv"}
     counts = {**policy, **{key: audit[key] for key in ("n_test_events", "n_complement_test_events",
-                                                     "scientific_gate_passed", "n_users_excluded_timestamp_tie")}}
+                                                     "scientific_gate_passed", "n_users_excluded_timestamp_tie",
+                                                     "department", "relation_definition")}}
     counts["qualified_anchor_leaves"] = [r["leaf_category"] for r in audit["leaves"]
                                          if r["spec_gate_passed"] is True and r["mixed_parent_gate_passed"] is True]
     if args.export_prepared:
@@ -360,27 +384,34 @@ def _run_bridge(args, stage, preflight):
 
     from slate_basket.data.amazon_relational import make_prediction_request
     from slate_basket.evaluation.compatibility import (
+        RELATION_DEFINITION,
         CompatibilityGrader,
         assess_stage_c_scientific_acceptance,
+        classify_next_item_relation,
         evaluate_r6a_cg_grid,
         fit_bridge_calibration,
+        fit_leaf_strictness_threshold,
         freeze_stage_c_pools,
         r6a_excluded_items,
         report_h1a_native,
         report_substitute_side,
         score_stored_compatibility_slate,
+        strict_complement_leaf,
     )
 
     admission, qualified, manifest = preflight
     data = _load_prepared(args) if args.prepared else _raw_inputs(args)
     if manifest is not None and _prepared_manifest(args.prepared) != manifest:
         raise ValueError("Prepared cohort payloads changed during loading")
+    if admission["scientific_gate_verified"] and admission["department"] != data.department:
+        raise ValueError("Prepared department does not match the audit receipt")
     model_data = data.model
     accessory_map = model_data.complement_leaves_by_leaf if model_data.accessory_source == "preregistered" else None
     policy = _accessory_policy(accessory_map, model_data.min_train_cooc_count)
     leaves = dict(zip(model_data.items_model.item_idx, model_data.items_model.leaf_category, strict=True))
     complements = model_data.complement_leaves_by_leaf
     compat = model_data.train_compat_table
+    policy.update(department=data.department, compat_rule_source=compat.source, relation_definition=RELATION_DEFINITION)
     popularity = Counter(i for seq in model_data.train_sequences.values() for i in seq)
     pools = freeze_stage_c_pools(leaves, complements, popularity, args.pool_size)
     events = [e for e in data.test if qualified is None or leaves.get(e.history[-1]) in qualified]
@@ -424,13 +455,21 @@ def _run_bridge(args, stage, preflight):
                                                 leaves, complements, compat, k=args.k)
                     for arm, result in arms.items():
                         yield {"user_id": request.user_id, "anchor_item": anchor, "model": model.model_id,
-                               "pool": kind, "arm": arm, "slate": result.slate}
+                               "pool": kind, "arm": arm, "slate": result.slate, "latency_ms": result.latency_ms}
 
     _jsonl_write(stage / "slates.jsonl", predict())
     _json(stage / "candidate_pool.json", {"native_next_item": pools.native,
                                          "accessory_by_anchor_leaf": dict(pools.accessory_by_anchor_leaf)})
     grader = CompatibilityGrader(data.compatibility_oracle)
+    strictness = fit_leaf_strictness_threshold(compat, leaves, complements)
     test = {e.user_id: e for e in events}
+    labels_by_user = {}
+    for user, event in test.items():
+        anchor, target = event.history[-1], event.target_item
+        relation = classify_next_item_relation(anchor, target, data.compatibility_oracle, leaves, complements)
+        labels_by_user[user] = {"relation": relation,
+                                "strict_complement_leaf": strict_complement_leaf(relation, leaves.get(target), strictness),
+                                "pair_hard_interface_match": grader.pair_hard_interface_match(anchor, target, relation, leaves)}
     metrics, unique = [], set()
     for row in _jsonl_read(stage / "slates.jsonl"):
         user, kind, arm, slate = row["user_id"], row["pool"], row["arm"], row["slate"]
@@ -444,10 +483,8 @@ def _run_bridge(args, stage, preflight):
                 or len(slate) != min(args.k, len(pool_set) - len(banned))):
             raise ValueError("Stored-slate pool, mask, identity or fill contract failed")
         unique.add(key)
-        relation = data.compatibility_oracle.relation(anchor, event.target_item)
-        metrics.append({"user_id": user, "model": row["model"], "pool": kind, "arm": arm, "relation": relation,
-                        "strict_complement": grader.is_strict_complement(anchor, event.target_item, relation, leaves),
-                        "target_in_pool": event.target_item in pool_set,
+        metrics.append({"user_id": user, "model": row["model"], "pool": kind, "arm": arm, **labels_by_user[user],
+                        "target_in_pool": event.target_item in pool_set, "latency_ms": row["latency_ms"],
                         **score_stored_compatibility_slate(slate, anchor, event.target_item, grader,
                                                            leaves, complements, args.k,
                                                            coverage_source=model_data.accessory_source)})
@@ -455,6 +492,11 @@ def _run_bridge(args, stage, preflight):
         raise ValueError("Stored-slate arm/request coverage failed")
     native = [row for row in metrics if row["pool"] == "native_next_item"]
     h1a = report_h1a_native(row for row in native if row["arm"] == "Top-K")
+    h1a.update(relation_definition=RELATION_DEFINITION, leaf_strictness={
+        "source": compat.source, "definition": "incompatible_fraction_of_known_train_pairs_by_target_leaf",
+        "median_threshold": strictness.threshold, "comparison": ">=",
+        "by_leaf": dict(strictness.strictness_by_leaf), "known_pairs_by_leaf": dict(strictness.known_pairs_by_leaf),
+    })
     acceptance = assess_stage_c_scientific_acceptance(
         h1a, metrics, audit_verified=admission["scientific_gate_verified"], accessory_source=model_data.accessory_source,
         allow_cross_period_text=args.allow_cross_period_text, synthetic=args.synthetic,
@@ -462,15 +504,20 @@ def _run_bridge(args, stage, preflight):
     scientific = {"exploratory_only": acceptance["exploratory_only"], "scientific_acceptance": acceptance}
     frame = pd.DataFrame.from_records(row for row in metrics if row["pool"] == "accessory_bridge")
     groups = frame.groupby(["model", "arm"], sort=True)
-    summary = groups[list(metrics[0])[7:] + ["target_in_pool"]].mean()
-    summary = summary.rename(columns={"target_in_pool": "target_in_pool_rate"}).join(
-        groups.size().rename("n_events")).reset_index()
+    summary = groups[["incompat_at_k", "unknown_at_k", "fill_at_k", "ndcg_at_k", policy["coverage_metric"],
+                      "mixed_parent_exclusions", "target_in_pool"]].mean()
+    summary = summary.rename(columns={"target_in_pool": "target_in_pool_rate"})
+    summary["n_events"] = groups.size()
+    for p in (50, 95):
+        summary[f"latency_p{p}_ms"] = groups.latency_ms.quantile(p / 100)
+    summary = summary.reset_index()
     _csv(stage / "event_metrics.csv", metrics)
     _csv(stage / "h1a.csv", h1a["groups"])
     _json(stage / "h1a.json", h1a)
     summary.to_csv(stage / "bridge.csv", index=False)
     _json(stage / "bridge.json", {
         "summary": summary.to_dict("records"),
+        "latency_scope": "arm_mask_and_selection_after_shared_scoring_and_calibration",
         **policy,
         **scientific,
         "substitute_side_native_control": report_substitute_side(native),
@@ -492,7 +539,8 @@ def _raw_inputs(args):
                                   seed=args.seed, scratch_dir=args.scratch_dir, interaction_source=args.interaction_source,
                                   allow_cross_period_text=args.allow_cross_period_text,
                                   accessory_leaves_by_anchor_leaf=args.accessory_leaves,
-                                  min_train_cooc_count=args.min_train_cooc_count or 2)
+                                  min_train_cooc_count=args.min_train_cooc_count or 2,
+                                  department=getattr(args, "department", None))
 
 
 def _publish(args):
@@ -525,7 +573,7 @@ def _publish(args):
             stage.mkdir()
             files, counts = (_run_audit(args, stage) if preflight is None else _run_bridge(args, stage, preflight))
             generation = f"run_{temp.name.removeprefix('.stage_c_')}"
-            receipt = {"receipt_version": 4, "dataset": DATASET, "protocol": PROTOCOL, "cohort": generation,
+            receipt = {"receipt_version": 5, "dataset": DATASET, "protocol": PROTOCOL, "cohort": generation,
                        "interaction_source": args.interaction_source,
                        "allow_cross_period_text": args.allow_cross_period_text,
                        "status": "ok", "mode": args.mode, "seed": args.seed,
@@ -552,6 +600,7 @@ def main(argv=None):
                   "audit-receipt"):
         parser.add_argument(f"--{field}", type=Path)
     parser.add_argument("--interaction-source", choices=("2018", "2023"), default="2018")
+    parser.add_argument("--department", help="match a leaf/category path token before joining or splitting Amazon data")
     parser.add_argument("--allow-cross-period-text", action="store_true",
                         help="sensitivity only: use matched other-period text, never expand the item universe")
     parser.add_argument("--accessory-leaves-by-anchor-leaf", dest="accessory_leaves", type=Path,
@@ -574,6 +623,8 @@ def main(argv=None):
     parser.add_argument("--letter-weight-grid", type=float, nargs=2, action="append", metavar=("CF", "DIV"),
                         help="optional pairs selected only by val/tuning next-item NDCG")
     args = parser.parse_args(argv)
+    if args.mode == "eval_bridge" and args.batch_size < 2:
+        parser.error("eval_bridge requires --batch-size >= 2")
     raw = (args.meta_2018, args.reviews_2018, args.meta_2023, args.ratings_2023)
     if args.prepared:
         if args.mode != "eval_bridge" or any(raw):
@@ -597,6 +648,10 @@ def main(argv=None):
             or (args.min_train_cooc_count is not None and args.min_train_cooc_count < 2)):
         parser.error("Invalid training/decoding budget; LETTER needs at least four codes per level")
     try:
+        if args.department is not None:
+            from slate_basket.data.amazon_relational import normalize_department
+
+            args.department = normalize_department(args.department)
         if args.accessory_leaves is not None:
             from slate_basket.data.amazon_relational import validate_accessory_leaves
 

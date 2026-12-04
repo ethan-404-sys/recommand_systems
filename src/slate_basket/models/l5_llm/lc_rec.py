@@ -1,11 +1,15 @@
 """LC-Rec core-three alignment: local causal LM, LoRA, and balanced four-level SIDs."""
 
+from array import array
+from bisect import bisect_right
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from inspect import signature
 from math import isfinite
 from operator import index
 from pathlib import Path
+from random import Random
 
 import numpy as np
 import torch
@@ -18,7 +22,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from slate_basket.models.base import PredictionRequest
 from slate_basket.models.l4_generative.etegrec import _atomic_torch_save, _distance_logits
 from slate_basket.models.l4_generative.t5_sid_backbone import SIDTrie
-from slate_basket.models.l4_generative.tiger import NextItemFitConfig, _next_item_batches, _prepare_sequences
+from slate_basket.models.l4_generative.tiger import NextItemFitConfig, _prepare_sequences
 from slate_basket.models.l5_llm.semantic_ids import strict_amazon_item_texts
 from slate_basket.models.tokenizers.rq_vae import RQVAEConfig, RQVAETokenizer, disambiguate_codes
 
@@ -183,33 +187,78 @@ def _strict_text_map(items_df):
     return dict(zip(ids, texts, strict=True))
 
 
+class LCRecMultitaskDataset(Sequence):
+    """Store (task, item or sequence row, target offset) triples, not rendered prompts."""
+
+    def __init__(self, texts, sids, seqs, *, max_history, max_examples, seed):
+        if max_history < 1 or (max_examples is not None and max_examples < 1):
+            raise ValueError("max_history and max_examples must be positive")
+        if texts.keys() != sids.keys():
+            raise ValueError("LC-Rec SIDs must align to the approved item catalog")
+        self.texts, self.sids, self.seqs, self.max_history = texts, sids, seqs, max_history
+        self.refs = array("q")
+        rng = Random(seed)
+        for seen, ref in enumerate(self._references()):
+            if max_examples is None or seen < max_examples:
+                self.refs.extend(ref)
+            elif (chosen := rng.randrange(seen + 1)) < max_examples:
+                self.refs[3 * chosen:3 * chosen + 3] = array("q", ref)
+
+    def _references(self):
+        for item in sorted({i for _, seq, _ in self.seqs for i in seq}):
+            if self.texts[item]:
+                yield 0, item, 0
+                yield 1, item, 0
+        for row, (_, seq, ends) in enumerate(self.seqs):
+            for offset in range(ends[0] if ends else 1, len(seq)):
+                start, stop = self._bounds(ends, offset)
+                yield 2, row, offset
+                if all(self.texts[seq[j]] for j in range(start, stop)):
+                    yield 3, row, offset
+                if self.texts[seq[offset]]:
+                    yield 4, row, offset
+
+    def _bounds(self, ends, offset):
+        stop = ends[bisect_right(ends, offset) - 1] if ends else offset
+        return max(0, stop - self.max_history), stop
+
+    def __len__(self):
+        return len(self.refs) // 3
+
+    def __getitem__(self, j):
+        if isinstance(j, slice):
+            return [self[i] for i in range(*j.indices(len(self)))]
+        j = index(j)
+        if j < 0:
+            j += len(self)
+        if not 0 <= j < len(self):
+            raise IndexError(j)
+        task, row, offset = self.refs[3 * j:3 * j + 3]
+        if task == 0:
+            return LCRecExample("index_text", f"Give the title and description for index {_sid_text(self.sids[row])}.",
+                                self.texts[row])
+        if task == 1:
+            return LCRecExample("index_text", f"Give the item index for this text: {self.texts[row]}",
+                                _sid_text(self.sids[row]))
+        _, seq, ends = self.seqs[row]
+        start, stop = self._bounds(ends, offset)
+        target = seq[offset]
+        if task == 3:
+            prompt = "Predict the next item index. Text history: " + "\n".join(self.texts[seq[i]] for i in range(start, stop))
+            return LCRecExample("asymmetric", prompt, _sid_text(self.sids[target]))
+        history = [_sid_text(self.sids[seq[i]]) for i in range(start, stop)]
+        if task == 2:
+            return LCRecExample("sequential", _sequential_prompt(history), _sid_text(self.sids[target]))
+        return LCRecExample("asymmetric", "Predict the next item's title and description. "
+                            f"Item index history: {' '.join(history)}", self.texts[target])
+
+
 def build_lc_rec_multitask_examples(items_df, item_sids, train_sequences, *, train_group_sizes=None,
-                                     max_history=20, seed=13):
-    """Build the three core tasks from approved catalog text and train-only edges."""
-    if max_history < 1:
-        raise ValueError("max_history must be positive")
-    texts = _strict_text_map(items_df)
-    sids = {i: _sid_text(s) for i, s in _checked_sids(item_sids).items()}
-    if set(texts) != set(sids):
-        raise ValueError("LC-Rec SIDs must align to the approved item catalog")
+                                     max_history=20, max_examples=None, seed=13):
+    """Index the three core tasks from approved catalog text and train-only edges."""
+    texts, sids = _strict_text_map(items_df), _checked_sids(item_sids)
     seqs = _prepare_sequences(train_sequences, sids, train_group_sizes)
-    train_items = sorted({i for _, seq, _ in seqs for i in seq})
-    examples = []
-    for i in train_items:
-        if texts[i]:
-            examples.extend((LCRecExample("index_text", f"Give the title and description for index {sids[i]}.", texts[i]),
-                             LCRecExample("index_text", f"Give the item index for this text: {texts[i]}", sids[i])))
-    for _, histories, targets in _next_item_batches(seqs, 1024, max_history, np.random.default_rng(seed)):
-        for h, t in zip(histories, targets, strict=True):
-            sid_history = [sids[i] for i in h]
-            examples.append(LCRecExample("sequential", _sequential_prompt(sid_history), sids[t]))
-            if all(texts[i] for i in h):
-                examples.append(LCRecExample("asymmetric", "Predict the next item index. Text history: "
-                                             + "\n".join(texts[i] for i in h), sids[t]))
-            if texts[t]:
-                examples.append(LCRecExample("asymmetric", "Predict the next item's title and description. "
-                                             + f"Item index history: {' '.join(sid_history)}", texts[t]))
-    return examples
+    return LCRecMultitaskDataset(texts, sids, seqs, max_history=max_history, max_examples=max_examples, seed=seed)
 
 
 @dataclass(frozen=True)
@@ -224,11 +273,13 @@ class LCRecConfig:
     epochs: int = 3
     batch_size: int = 8
     lr: float = 2e-4
+    max_examples: int | None = None
 
     def __post_init__(self):
         if (min(self.max_history, self.max_prompt_tokens, self.lora_rank, self.lora_alpha,
                 self.epochs, self.batch_size) < 1 or self.max_response_tokens < 4 or not self.lora_targets
-                or not 0 <= self.lora_dropout < 1 or not isfinite(self.lr) or self.lr <= 0):
+                or not 0 <= self.lora_dropout < 1 or not isfinite(self.lr) or self.lr <= 0
+                or (self.max_examples is not None and self.max_examples < 1)):
             raise ValueError("Invalid LC-Rec configuration")
 
 
@@ -391,8 +442,8 @@ class LCRecRecommender:
             # Public catalog features can be indexed without using any held-out interactions.
             self._install_sids(self.quantizer.item_sids(f, list(texts)))
         c = self.config
-        examples = build_lc_rec_multitask_examples(items_df, self.item_sids, train_sequences,
-                                                  train_group_sizes=train_group_sizes, max_history=c.max_history, seed=seed)
+        examples = LCRecMultitaskDataset(texts, self.item_sids, train, max_history=c.max_history,
+                                        max_examples=c.max_examples, seed=seed)
         optimizer = torch.optim.AdamW((p for p in self.model.parameters() if p.requires_grad), lr=c.lr)
         rng = np.random.default_rng(seed)
         losses = []
