@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import argparse
+import os
 import pathlib
 import sys
 import urllib.error
 import urllib.request
 import zipfile
 
-TOKEN_PATH = pathlib.Path.home() / ".kaggle" / "access_token"
+DEFAULT_TOKEN_PATH = pathlib.Path(
+    os.environ.get("KAGGLE_TOKEN_PATH", str(pathlib.Path.home() / ".kaggle" / "access_token"))
+)
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 DATASETS = [
@@ -73,10 +77,19 @@ def download_file(name: str, url: str, dest: pathlib.Path, token: str) -> None:
 
 
 def main() -> None:
-    if not TOKEN_PATH.exists():
-        print(f"Missing Kaggle token at {TOKEN_PATH}", file=sys.stderr)
+    parser = argparse.ArgumentParser(description="Download core Kaggle datasets (Instacart & Complete Journey).")
+    parser.add_argument(
+        "--token-path",
+        type=pathlib.Path,
+        default=DEFAULT_TOKEN_PATH,
+        help="Path to Kaggle Bearer access_token file (or set KAGGLE_TOKEN_PATH).",
+    )
+    args = parser.parse_args()
+    token_path = args.token_path
+    if not token_path.exists():
+        print(f"Missing Kaggle token at {token_path}", file=sys.stderr)
         sys.exit(1)
-    token = TOKEN_PATH.read_text(encoding="utf-8").strip()
+    token = token_path.read_text(encoding="utf-8").strip()
     for name, url, dest in DATASETS:
         download_file(name, url, dest, token)
 

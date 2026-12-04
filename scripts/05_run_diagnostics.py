@@ -8,23 +8,27 @@ import sys
 from pathlib import Path
 import pandas as pd
 
+from slate_basket.data.datasets import SUPPORTED_DATASETS
 from slate_basket.evaluation.diagnostics import run_pre_analysis_checks
 from slate_basket.evaluation.slate_store import load_slates
+from slate_basket.verify import resolve_slates_path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Appendix C.1 diagnostics on stored slates.")
-    parser.add_argument("--dataset", required=True, choices=["instacart", "complete_journey"])
+    parser.add_argument("--dataset", required=True, choices=SUPPORTED_DATASETS)
     parser.add_argument("--pool-tag", default="main_N200")
     parser.add_argument("--seed", type=int, default=13)
+    parser.add_argument("--slates-tag", help="Default: prefer stored phase2 slates over phase1.")
     parser.add_argument("--k", type=int, default=10)
     args = parser.parse_args()
 
     proc_dir = PROJECT_ROOT / "data" / "processed" / args.dataset
     pool_dir = PROJECT_ROOT / "data" / "pools" / args.dataset
-    slate_path = PROJECT_ROOT / "outputs" / "slates" / args.dataset / f"slates_phase1_{args.pool_tag}_seed{args.seed}.parquet"
+    slate_dir = PROJECT_ROOT / "outputs" / "slates" / args.dataset
+    slates_tag, slate_path = resolve_slates_path(slate_dir, args.pool_tag, args.seed, args.slates_tag)
 
     slates_df = load_slates(slate_path)
     masks_df = pd.read_parquet(proc_dir / "masks.parquet")
@@ -40,7 +44,7 @@ def main() -> None:
     if not all_passed:
         print("FAILED mandatory pre-analysis checks!", file=sys.stderr)
         sys.exit(1)
-    print(f"ALL {len(report)} METHODS PASSED mandatory Appendix C.1 implementation checks.", flush=True)
+    print(f"[{slates_tag}] ALL {len(report)} METHODS PASSED mandatory Appendix C.1 implementation checks.", flush=True)
 
 
 if __name__ == "__main__":

@@ -22,21 +22,32 @@ def mask_single_order(
     m: int | None = None,
     ratio: float = 0.50,
     sequential: bool = False,
+    *,
+    observed_count: int | None = None,
 ) -> tuple[list[int], list[int]]:
     """Split distinct basket items B into disjoint observed O and masked target T.
 
     Args:
         items: Distinct items in order B (in add-to-cart order if available).
-        mode: 'fixed_count' (leave_one m=1, leave_multi_m3 m=3) or 'fixed_ratio' (half_basket ratio=0.5).
+        mode: 'fixed_count' / 'fixed_ratio' (target sizes) or 'fixed_observed' (observed size).
         seed: Deterministic per-order RNG seed.
         m: Target count when mode == 'fixed_count'.
         ratio: Target fraction when mode == 'fixed_ratio' (m = max(1, floor(|B| * ratio))).
         sequential: If True, hide the last m items added to the cart instead of random selection.
+        observed_count: Exact observed count for 'fixed_observed' (m is also accepted).
     """
     n = len(items)
     if n < 2:
         raise ValueError(f"Basket must have at least 2 distinct items to mask; got {n}")
 
+    if mode == "fixed_observed":
+        if observed_count is not None and m is not None:
+            raise ValueError("Supply only one of observed_count and m")
+        count = _checked_observed_counts((m if observed_count is None else observed_count,))[0]
+        if count >= n:
+            raise ValueError(f"fixed_observed requires count < basket size {n}; got {count}")
+        permutation = items if sequential else np.random.default_rng(seed).permutation(items)
+        return _observed_prefix(items, permutation, count)
     if mode == "fixed_count":
         if m is None or m < 1:
             raise ValueError(f"fixed_count requires m >= 1; got {m}")
@@ -57,6 +68,48 @@ def mask_single_order(
     observed = [int(items[idx]) for idx in range(n) if idx not in target_positions]
     target = [int(items[idx]) for idx in range(n) if idx in target_positions]
     return observed, target
+
+
+def _checked_observed_counts(counts: Sequence[int]) -> tuple[int, ...]:
+    counts = tuple(counts)
+    if (not counts or any(isinstance(c, (bool, np.bool_)) or not isinstance(c, (int, np.integer))
+                          or c < 1 for c in counts)
+            or tuple(sorted(set(counts))) != counts):
+        raise ValueError("Observed counts must be positive, distinct, increasing integers")
+    return counts
+
+
+def _observed_prefix(items, permutation, count):
+    observed = [int(x) for x in permutation[:count]]
+    selected = set(observed)
+    return observed, [int(x) for x in items if x not in selected]
+
+
+def build_nested_observed_masks(
+    orders: pd.DataFrame, observed_counts: Sequence[int] = (1, 2, 3), seed: int = 42,
+) -> pd.DataFrame:
+    """One permutation per eligible order; changing c only reveals its next item."""
+    counts = _checked_observed_counts(observed_counts)
+    keys = ["split", "user_id", "order_id"]
+    if orders[keys].isna().any().any() or orders.duplicated(keys).any():
+        raise ValueError("Nested masks require unique, non-null order keys")
+    columns = keys + ["mask_id", "observed_items", "target_items", "common_target_items",
+                      "n_observed", "n_target"]
+    records = []
+    for split, user, order, items in orders[keys + ["items"]].itertuples(index=False, name=None):
+        if len(items) <= counts[-1]:
+            continue
+        if len(set(items)) != len(items):
+            raise ValueError(f"Nested masks require distinct items in order {order}")
+        permutation = np.random.default_rng(_deterministic_seed(
+            seed, user, order, "fixed_observed",
+        )).permutation(items)
+        _, common_target = _observed_prefix(items, permutation, counts[-1])
+        for count in counts:
+            observed, target = _observed_prefix(items, permutation, count)
+            records.append((split, user, order, f"fixed_observed_{count}", observed, target,
+                            common_target.copy(), count, len(target)))
+    return pd.DataFrame.from_records(records, columns=columns)
 
 
 def build_masks_table(

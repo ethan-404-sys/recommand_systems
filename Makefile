@@ -1,4 +1,4 @@
-.PHONY: help sim prepare pools train slates diagnostics studies test lint
+.PHONY: help sim prepare pools train slates diagnostics studies verify test lint
 
 PYTHON ?= .venv/bin/python
 DATASET ?= complete_journey
@@ -36,6 +36,10 @@ diagnostics:
 
 studies:
 	$(PYTHON) scripts/06_run_studies.py --dataset $(DATASET) --pool-tag $(POOL_TAG) --seed $(SEED)
+
+verify:
+	$(PYTHON) -B scripts/verify_repo.py
+	$(PYTHON) -m pytest -q tests
 
 test:
 	.venv/bin/pytest -q tests

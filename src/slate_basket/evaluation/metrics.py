@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 from typing import Mapping, Sequence
 
 
@@ -16,6 +17,26 @@ def recall_at_k(slate: Sequence[int], targets: set[int], k: int) -> float:
     if not targets:
         return 0.0
     return hits_at_k(slate, targets, k) / len(targets)
+
+
+@lru_cache(maxsize=128)
+def _dcg_discounts(k: int) -> tuple[float, ...]:
+    return tuple(1.0 / math.log2(rank + 1) for rank in range(1, k + 1))
+
+
+def ndcg_at_k(slate: Sequence[int], targets: set[int], k: int) -> float:
+    """Binary NDCG in stored rank order, with an ideal over all hidden targets."""
+    if k <= 0 or not targets:
+        return 0.0
+    seen = set()
+    discounts = _dcg_discounts(k)
+    gains = []
+    for item, discount in zip(slate[:k], discounts):
+        if item in targets and item not in seen:
+            gains.append(discount)
+            seen.add(item)
+    ideal = sum(discounts[:len(targets)])
+    return sum(gains) / ideal
 
 
 def covered_categories_at_k(
@@ -60,7 +81,7 @@ def revcov_at_k(
     if total_val <= 0.0:
         return 0.0
     hit_val = sum(item_prices.get(i, 0.0) for i in slate[:k] if i in targets)
-    return hit_val / total_val
+    return min(1.0, max(0.0, hit_val / total_val))
 
 
 def hr_and_ndcg_single_item(slate: Sequence[int], target_item: int, k: int) -> tuple[float, float]:

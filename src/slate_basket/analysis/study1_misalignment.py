@@ -35,6 +35,7 @@ METHOD_ORDER = [
     ("L4", "TIGER-Set"),
     ("L4", "DMSG-H"),
     ("L4", "DDBC-H"),
+    ("L4", "AR-Static"),
     ("L4", "AR-Gen"),
     ("L5", "LLM-Rerank"),
     ("L5", "LLM-Cat->Item"),

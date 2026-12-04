@@ -5,7 +5,7 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
-.venv/
+.venv
 venv/
 
 # OS & Editors
@@ -35,6 +35,9 @@ data/semantic_ids/**
 !data/semantic_ids/
 !data/semantic_ids/.gitkeep
 
+data/models/*
+!data/models/.gitkeep
+
 outputs/checkpoints/**
 !outputs/checkpoints/
 !outputs/checkpoints/.gitkeep
@@ -45,9 +48,24 @@ outputs/slates/**
 
 outputs/metrics/*.parquet
 
+outputs/tables/**
+!outputs/tables/
+!outputs/tables/.gitkeep
+
+outputs/figures/**
+!outputs/figures/
+!outputs/figures/.gitkeep
+
+outputs/reports/**
+outputs/**/*.lock
+
 outputs/logs/**
 !outputs/logs/
 !outputs/logs/.gitkeep
+
+# Codex backend & smoke runtime artifacts
+.runtime/
+.expctl-receipts/
 
 # Secrets & API Keys
 .env
