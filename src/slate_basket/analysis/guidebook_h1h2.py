@@ -10,17 +10,17 @@ import numpy as np
 import pandas as pd
 from scipy.stats import rankdata, t
 
-DATASETS = ("instacart", "online_retail_ii", "complete_journey")
-LEVELS = {
-    "Pop": "L0", "GP-TopFreq": "L0", "TIFU-KNN": "L0", "BCT": "L1", "SASRec": "L1",
-    "MMR": "L2", "DPP": "L2", "Type-then-Item": "L3", "Pairwise-Greedy": "L3",
-    "Coverage-Greedy": "L3", "AR-Gen": "L4", "TIGER-Set": "L4", "DMSG-H": "L4",
-    "DDBC-H": "L4", "LLM-Rerank": "L5", "LLM-Cat->Item": "L5",
-    "LLM-SID-Gen": "L5", "LLM-SID-Gen+CovRL": "L5",
-}
-FORMAL = tuple(LEVELS)
-L03, L04, L5 = FORMAL[:10], FORMAL[:14], FORMAL[14:]
-CONTROLS = {"AR-Static": "L4", "Pool-prefix@10": "Control"}
+from slate_basket.data.registry import FROZEN_THREE_DATASETS
+from slate_basket.methods.registry import formal_methods, method_level_map, methods_by_levels
+
+DATASETS = FROZEN_THREE_DATASETS
+LEVELS = method_level_map(formal_only=True)
+FORMAL = formal_methods()
+_L03_LEVELS = ("L0", "L1", "L2", "L3")
+L03 = methods_by_levels(_L03_LEVELS)
+L04 = methods_by_levels((*_L03_LEVELS, "L4"))
+L5 = methods_by_levels("L5")
+CONTROLS = method_level_map(controls_only=True)
 FOCAL = (("Coverage-Greedy", "BCT"), ("AR-Gen", "BCT"), ("Coverage-Greedy", "AR-Gen"))
 # Display directions follow Guidebook Fig. 5b (the last pair reverses Table 8).
 EQUAL = (*FOCAL[:2], ("AR-Gen", "Coverage-Greedy"))

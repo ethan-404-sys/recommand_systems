@@ -14,6 +14,7 @@ import pandas as pd
 
 from slate_basket.evaluation.inference import paired_user_bootstrap_ci
 from slate_basket.evaluation.metrics import catcov_at_k, revcov_at_k
+from slate_basket.methods.registry import METHOD_REGISTRY
 from slate_basket.models.l3_rerank.coverage_greedy import coverage_greedy_select
 
 if TYPE_CHECKING:
@@ -24,10 +25,8 @@ DATASET = "complete_journey"
 MAIN_MASK = "half_basket_main"
 PROMOTIONAL_SLOTS = (0, 1, 2, 3)
 CONVERSION_RATES = (0.05, 0.10, 0.20, 0.30)
-FOCAL_METHODS = {
-    "GP-TopFreq": "L0", "BCT": "L1", "DPP": "L2", "Coverage-Greedy": "L3",
-    "Pairwise-Greedy": "L3", "AR-Gen": "L4",
-}
+FOCAL_METHODS = {name: METHOD_REGISTRY[name].level for name in
+                 ("GP-TopFreq", "BCT", "DPP", "Coverage-Greedy", "Pairwise-Greedy", "AR-Gen")}
 ORDER_KEYS = ["user_id", "order_id"]
 ARCallback = Callable[[str, Sequence[int], Sequence[int], int], Sequence[int]]
 

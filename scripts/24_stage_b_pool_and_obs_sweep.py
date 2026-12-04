@@ -26,7 +26,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from slate_basket.analysis.guidebook_h1h2 import adjust_rows, interval, user_bootstrap
-from slate_basket.calibration.isotonic import HitProbabilityCalibrator, raw_hit_probabilities
+from slate_basket.calibration.isotonic import HitProbabilityCalibrator
+from slate_basket.calibration.workflow import (
+    calibrated_hit_probabilities, fit_fixed_temperature, fixed_temperature_thresholds, hit_probs,
+    probability_fit, require_calibration_rows,
+)
 from slate_basket.data.masking import build_nested_observed_masks
 from slate_basket.data.splits import verify_no_leakage
 from slate_basket.data.statistics import build_user_item_history, load_training_statistics
@@ -34,6 +38,7 @@ from slate_basket.evaluation.diagnostics import SLATE_KEY_COLUMNS, run_pre_analy
 from slate_basket.evaluation.metrics import (
     catcov_at_k, covered_categories_at_k, ndcg_at_k, recall_at_k,
 )
+from slate_basket.evaluation.receipts import write_receipt
 from slate_basket.evaluation.slate_store import load_slates, save_slates
 from slate_basket.models.l0_frequency.tifu_knn import TIFUKNNRecommender
 from slate_basket.models.l1_independent.bct import BCTRecommender
@@ -410,35 +415,27 @@ class ProbabilityMap:
 
     def predict(self, scores, count):
         if self.bct_calibrator is None:
-            return prior_script("21_run_l3xl5_and_cj_cd_probe.py")["hit_probs"](scores, count, self.fit)[1]
-        cal = self.bct_calibrator
-        return cal.transform(raw_hit_probabilities(scores, cal.get_expected_m(count)))
+            return hit_probs(scores, count, self.fit)[1]
+        return calibrated_hit_probabilities(self.bct_calibrator, scores, count)
 
 
 def fit_mapping(cal, source, models):
     unique_keys(cal, ORDER_KEYS)
-    if (not cal["user_id"].is_unique or not cal["split"].eq("val").all()
-            or not cal["val_role"].eq("calibration").all()):
-        raise ValueError("Probability fitting requires distinct val/calibration users only")
+    require_calibration_rows(cal)
     obs, pools = cal["observed_items"].tolist(), cal["candidate_pool"].tolist()
     scores = checked_scores(models.score(source, cal, "val", models.hist(cal, "val"), obs, pools), pools)
     labels = np.stack([np.isin(p, t) for p, t in zip(pools, cal["target_items"], strict=True)])
     if not labels.any() or labels.all():
         raise ValueError(f"{source}: calibration needs positive and negative candidates")
     if source == BCT:
-        fit = HitProbabilityCalibrator()
-        counts = cal["n_observed"].to_numpy()
-        fit.fit_expected_m(counts, cal["n_target"].to_numpy())
-        raw = np.stack([raw_hit_probabilities(s, fit.get_expected_m(o)) for s, o in zip(scores, counts)])
-        report = fit.fit_isotonic(raw.ravel(), labels.ravel())
+        fit, report = fit_fixed_temperature(cal, scores, labels, source=source)
         return ProbabilityMap(source, {
             **asdict(report), "fit_split": "val", "fit_role": "calibration", "n_fit_orders": len(cal),
             "tau": 1.0, "m_by_observed": fit.expected_m_by_obs_len, "global_m": fit.global_expected_m,
-            "isotonic_x": fit.iso.X_thresholds_.tolist(), "isotonic_y": fit.iso.y_thresholds_.tolist(),
+            **fixed_temperature_thresholds(fit),
         }, fit)
-    step21 = prior_script("21_run_l3xl5_and_cj_cd_probe.py")
-    fit = step21["probability_fit"](cal, scores, labels)
-    probs = [step21["hit_probs"](s, o, fit)[1] for s, o in zip(scores, cal["n_observed"])]
+    fit = probability_fit(cal, scores, labels)
+    probs = [hit_probs(s, o, fit)[1] for s, o in zip(scores, cal["n_observed"])]
     fit["calibrated_brier"] = float(np.mean((np.stack(probs) - labels) ** 2))
     return ProbabilityMap(source, fit)
 
@@ -1050,7 +1047,7 @@ def run(args, experiment, slates_dir, tables_dir, sync):
     report["undefined_explore"] = "excluded from Explore-Recall means and paired contrasts; see n_explore_orders"
     report["contrast_sign"] = "condition_b/method_b minus condition_a/method_a"
     report["artifacts"] = ["metrics.csv", "ceilings.csv", "paired_contrasts.csv"]
-    (tables_dir / "receipt.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    write_receipt(tables_dir / "receipt.json", report)
     return report
 
 

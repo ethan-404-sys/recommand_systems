@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from slate_basket.analysis import guidebook_h1h2 as g
 from slate_basket.analysis import stage_a_diagnostics as a
+from slate_basket.data.registry import get_dataset_spec
 from slate_basket.io import atomic_write_csv, atomic_write_json
 
 SLATE_COLS = [*g.KEYS, "method", "k", "slate", "dataset", "seed", "pool_id"]
@@ -30,7 +31,7 @@ STEP7 = {
     "online_retail_ii": "slates_step7_decoder_decomp_step7-or2-full.parquet",
     "complete_journey": "probes/slates_cj_decoder_decomp.parquet",
 }
-FROZEN_COUNTS = {"instacart": 108963, "online_retail_ii": 2770, "complete_journey": 1590, "instacart_2k": 2000}
+FROZEN_COUNTS = {**{name: get_dataset_spec(name).frozen_test_users for name in g.DATASETS}, "instacart_2k": 2000}
 RECEIPT = "stage_a1_receipt.json"
 ENDPOINT_RESCUE_RECEIPT_VERSION = 4
 

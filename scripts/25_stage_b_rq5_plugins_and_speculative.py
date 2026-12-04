@@ -25,11 +25,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from slate_basket.analysis import guidebook_h1h2 as guide
-from slate_basket.calibration.isotonic import HitProbabilityCalibrator, raw_hit_probabilities
+from slate_basket.calibration.workflow import (
+    calibrated_hit_probabilities, fit_fixed_temperature, fixed_temperature_thresholds,
+    require_calibration_rows,
+)
 from slate_basket.data.statistics import load_training_statistics
 from slate_basket.evaluation.metrics import catcov_at_k, ndcg_at_k, recall_at_k
+from slate_basket.evaluation.receipts import read_receipt, write_receipt
 from slate_basket.evaluation.slate_store import save_slates
-from slate_basket.io import atomic_write_json
 from slate_basket.models.l5_llm import rq5_plugins as rq5
 
 K = 10
@@ -221,27 +224,24 @@ def frozen_cohorts(args):
 def fit_calibration(rows, score):
     """Appendix B hit mapping, fit separately on each arm's exposed candidates."""
     validate_focal(rows, "calibration")
-    model = HitProbabilityCalibrator()
-    model.fit_expected_m(rows["observed_items"].map(len).to_numpy(), rows["target_items"].map(len).to_numpy())
-    raw, labels = [], []
+    require_calibration_rows(rows)
+    scores, labels = [], []
     for row in rows.itertuples(index=False):
         r = request(row)
         scored = score(r)
         targets = set(row.target_items)
-        raw.append(raw_hit_probabilities([x.logp for x in scored], model.get_expected_m(len(r.observed))))
-        labels.extend(x.item in targets for x in scored)
-    if not any(labels) or all(labels):
-        raise ValueError("Isotonic calibration needs both positive and negative labels")
-    report = model.fit_isotonic(np.concatenate(raw), np.asarray(labels))
+        scores.append([x.logp for x in scored])
+        labels.append([x.item in targets for x in scored])
+    model, report = fit_fixed_temperature(rows, scores, labels)
 
     def calibrate(r, values):
-        return model.transform(raw_hit_probabilities(values, model.get_expected_m(len(r.observed))))
+        return calibrated_hit_probabilities(model, values, len(r.observed))
 
     return calibrate, dict(fit_split="val", fit_role="calibration", n_orders=len(rows),
                            n_candidates=report.n_samples, brier_raw=report.raw_brier,
                            brier_calibrated=report.calibrated_brier,
                            expected_m=model.expected_m_by_obs_len, global_m=model.global_expected_m,
-                           isotonic_x=model.iso.X_thresholds_.tolist(), isotonic_y=model.iso.y_thresholds_.tolist())
+                           **fixed_temperature_thresholds(model))
 
 
 def route_one(fit, features):
@@ -1068,7 +1068,7 @@ def output_dirs(args):
 
 def check_task_overwrite(args, receipt, task):
     if receipt.is_file():
-        merged = json.loads(receipt.read_text())
+        merged = read_receipt(receipt)
         legacy = merged["tasks"].get("shortlist_routing")
         if (legacy is not None and (legacy.get("routing") or {}).get("fit_role") != "tuning"
                 and not (task == "shortlist_routing" and args.overwrite_task)):
@@ -1180,7 +1180,7 @@ def publish_task(args, task, rows, focal, svc, evidence, study, tuning_path=None
             for name in TASKS if name in merged["tasks"]
         ], ignore_index=True), exclusive=True)
         merged["head_to_head"] = str(overview.relative_to(root))
-        atomic_write_json(receipt, merged, allow_nan=False)
+        write_receipt(receipt, merged, overwrite=True)
     print(f"{task}: Appendix C.1 PASS; receipt {receipt}", flush=True)
     if not passed:
         raise RuntimeError(f"Speculative T=0 exact slate parity failed; see {receipt}")

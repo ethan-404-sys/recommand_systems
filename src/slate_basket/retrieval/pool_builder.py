@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from typing import Mapping, Sequence
 import numpy as np
-from scipy import sparse
 
 from slate_basket.data.statistics import TrainingStatistics
+from slate_basket.retrieval.sparse_cooc import positive_cooc_sums
 
 
 def _normalize_scores(scores: np.ndarray) -> np.ndarray:
@@ -58,17 +58,7 @@ def build_candidate_pool_for_order(
     # 2. Item-to-item co-purchase component from frozen train_cooc matrix
     valid_obs = [int(x) for x in observed_items if 0 <= int(x) < stats.n_items]
     if valid_obs and w_cooc > 0.0:
-        # Sum sparse rows for observed items -> fast C-level sparse op
-        cooc_row = stats.cooc_matrix[valid_obs].sum(axis=0)
-        # Convert 1 x V matrix to nonzero indices & values
-        if sparse.issparse(cooc_row):
-            coo = cooc_row.tocoo()
-            idxs = coo.col
-            vals = coo.data.astype(np.float32)
-        else:
-            arr = np.asarray(cooc_row).ravel().astype(np.float32)
-            idxs = np.flatnonzero(arr > 0)
-            vals = arr[idxs]
+        idxs, vals = positive_cooc_sums(stats.cooc_matrix, valid_obs)
 
         if len(idxs) > 0:
             # Normalize by sqrt(item_count) to dampen pure popularity bias in co-occurrence

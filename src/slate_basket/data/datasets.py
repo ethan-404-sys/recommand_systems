@@ -9,7 +9,9 @@ import pandas as pd
 import pyarrow.types as pa_types
 import pyarrow.parquet as pq
 
-SUPPORTED_DATASETS = ("instacart", "complete_journey", "online_retail_ii", "hm_fashion")
+from slate_basket.data.registry import list_datasets
+
+SUPPORTED_DATASETS = list_datasets()
 _DEFAULT_BGE_MODEL_DIR = Path(__file__).resolve().parents[3] / "data" / "models" / "bge-base-en-v1.5"
 
 

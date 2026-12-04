@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import replace
 from fcntl import LOCK_EX, flock
 import json
 import os
@@ -14,7 +13,6 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
-from scipy import sparse
 
 from slate_basket.data.datasets import SUPPORTED_DATASETS
 from slate_basket.data.statistics import build_user_item_history, load_training_statistics
@@ -22,6 +20,8 @@ from slate_basket.io import atomic_output_path
 from slate_basket.models.l1_independent.bct import BCTRecommender
 from slate_basket.retrieval.ceilings import compute_pool_ceilings
 from slate_basket.retrieval.pool_builder import build_candidate_pool_for_order
+from slate_basket.retrieval.sparse_cooc import _HMSparseCooc as _HMSparseCooc
+from slate_basket.retrieval.sparse_cooc import _HMSparseRows as _HMSparseRows
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _DEFAULT_MASKS = ("leave_one", "leave_multi_m3", "half_basket_main")
@@ -54,34 +54,6 @@ def _select_eval_users(users_df: pd.DataFrame, max_users: int | None, seed: int 
         pick = rng.choice(u_arr, size=min(n_take, len(u_arr)), replace=False)
         chosen.extend(pick.tolist())
     return set(chosen)
-
-
-class _HMSparseCooc:
-    """Adapter for the shared ranker: CSR row sums that never densify to catalog width."""
-
-    def __init__(self, matrix: sparse.csr_matrix):
-        self.matrix = matrix
-
-    def __getitem__(self, observed: list[int]):
-        return _HMSparseRows(self.matrix[observed])
-
-
-class _HMSparseRows:
-    def __init__(self, rows: sparse.csr_matrix):
-        self.rows = rows
-
-    def sum(self, axis: int):
-        if axis != 0:
-            raise ValueError("H&M co-occurrence adapter only sums over observed items")
-        # The CSR gather owns its buffers. Fold them into one row and compress
-        # duplicate column IDs. Their ascending order matches flatnonzero on
-        # the dense reference, including ties at the argpartition cutoff.
-        rows = self.rows
-        union = sparse.csr_matrix((rows.data, rows.indices, [0, rows.nnz]), shape=(1, rows.shape[1]))
-        union.sum_duplicates()
-        union.data[union.data <= 0] = 0
-        union.eliminate_zeros()
-        return union
 
 
 def _build_hm_pool_for_order(history, observed, stats, popularity, pool_size):
@@ -192,7 +164,6 @@ def _write_hm_candidate_pools(
     stats = load_training_statistics(proc_dir)
     if pool_size > stats.n_items:
         raise ValueError(f"H&M pool N={pool_size} exceeds catalog size {stats.n_items}")
-    stats = replace(stats, cooc_matrix=_HMSparseCooc(stats.cooc_matrix))
     popularity = np.argsort(-stats.item_order_counts, kind="mergesort").astype(np.int32)
     items = pd.read_parquet(proc_dir / "items.parquet", columns=["item_idx", "category_id"])
     item_to_cat = dict(items.itertuples(index=False, name=None))

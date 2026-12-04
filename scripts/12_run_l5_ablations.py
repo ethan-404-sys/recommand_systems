@@ -18,6 +18,8 @@ SPEC = importlib.util.spec_from_file_location("l5_step4_shared", ROOT / "scripts
 common = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(common)
 
+from slate_basket.data.registry import get_dataset_spec
+
 PARENT = "LLM-SID-Gen"
 TRAINED = ("no_item_text", "no_alignment_stage")
 ABLATIONS = (*TRAINED, "no_generated_context", "no_constrained_decoding", "memorization_probe")
@@ -44,7 +46,8 @@ ARM_A, ARM_B, ARM_C, ARM_D, ARM_E = DECODER_ARMS
 ARM_E0 = "arm_e0_covrl_greedy_prefix_rep1p1"
 COVRL = "LLM-SID-Gen+CovRL"
 DECODER_BASES = {"BCT": "L1", "Coverage-Greedy": "L3", "AR-Gen": "L4"}
-LOCKED_COHORT_SIZE = {"online_retail_ii": 2770, "instacart": 2000, "complete_journey": 1590}
+LOCKED_COHORT_SIZE = {name: 2000 if name == "instacart" else get_dataset_spec(name).frozen_test_users
+                      for name in ("online_retail_ii", "instacart", "complete_journey")}
 LOCKED_MODEL_DIR = Path("data/models/Qwen2.5-1.5B-Instruct")
 SLOT1_ATOL = 1e-4
 SLOT_COLUMNS = (

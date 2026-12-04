@@ -15,21 +15,25 @@ from time import perf_counter_ns
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import minimize_scalar
-from scipy.special import softmax
-from sklearn.isotonic import IsotonicRegression
 from threadpoolctl import threadpool_limits
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from slate_basket.analysis import guidebook_h1h2 as guide
+from slate_basket.calibration.workflow import (
+    EPS as EPS, TAU_LIMITS, brier_ece, hit_probs, m_formula as m_formula, probability_fit,
+    require_calibration_rows,
+)
+from slate_basket.data.registry import get_dataset_spec
+from slate_basket.evaluation.receipts import read_receipt, validate_receipt, write_receipt
 from slate_basket.evaluation.slate_store import REQUIRED_SLATE_COLUMNS
 from slate_basket.models.l3_rerank.coverage_greedy import coverage_greedy_select
 
 KEYS, MASK, POOL, SEED = guide.KEYS, guide.MAIN, guide.POOL, guide.SEED
 K, N, EXACT_BATCH = 10, 200, 32
-SIZES = {"complete_journey": 1590, "online_retail_ii": 2770, "instacart": 108963}
+SIZES = {name: get_dataset_spec(name).frozen_test_users
+         for name in ("complete_journey", "online_retail_ii", "instacart")}
 TOP = "LLM-Exact4Tok (Top-K)"
 RAW = "LLM-Exact4Tok + CG (uncalibrated m-formula)"
 LLM = "LLM-Exact4Tok + CG (isotonic, llm_tie)"
@@ -42,8 +46,6 @@ BENCH_METHODS = ("LLM-Exact4Tok (noprefix, Top-K)", "LLM-Exact4Tok + CG (L3xL5)"
 METRICS = {"Recall@10": ("all", "recall"), "CatCov@10": ("all", "catcov"),
            "CoveredCategories@10": ("all", "covered_categories"),
            "Explore-Recall@10": ("new_explore", "recall")}
-EPS = 1e-7
-TAU_LIMITS = (0.01, 10000.0)
 
 
 @lru_cache
@@ -240,6 +242,8 @@ def histories(args, *, test=None, cal=None):
 
 
 def score_rows(args, focal, history, score, *, role):
+    if role == "calibration":
+        require_calibration_rows(focal)
     rows = []
     for i, row in enumerate(focal.itertuples(index=False), 1):
         pool = list(map(int, row.candidate_pool))
@@ -268,67 +272,6 @@ def validated_scores(args, stored, focal, *, role):
         scores.append(logp)
         labels.append(np.isin(pool, targets))
     return scores, labels
-
-
-def m_formula(logprobs, m, tau):
-    logits = np.asarray(logprobs, dtype=float)
-    q = softmax((logits - logits.max(axis=-1, keepdims=True)) / tau, axis=-1)
-    with np.errstate(divide="ignore"):
-        return -np.expm1(np.asarray(m)[..., None] * np.log1p(-q))
-
-
-def probability_fit(focal, scores, labels):
-    if (focal.empty or not focal["split"].eq("val").all() or not focal["val_role"].eq("calibration").all()
-            or not focal["user_id"].is_unique or len(scores) != len(labels) or len(scores) != len(focal)):
-        raise ValueError("Probability fitting requires only distinct val/calibration users")
-    by_obs = focal.groupby("n_observed")["n_target"].mean().to_dict()
-    global_m = float(focal["n_target"].mean())
-    m = np.array([by_obs[n] for n in focal["n_observed"]])
-    y = np.concatenate(labels).astype(float)
-    if np.unique(y).tolist() != [0.0, 1.0]:
-        raise ValueError("Isotonic fitting requires both positive and negative calibration candidates")
-    logits = np.stack(scores)
-
-    def probabilities(log_tau):
-        return m_formula(logits, m, np.exp(log_tau)).ravel()
-
-    def objective(log_tau):
-        return float(np.mean((probabilities(log_tau) - y) ** 2))
-
-    grid = np.linspace(*np.log(TAU_LIMITS), 31)
-    losses = np.array([objective(x) for x in grid])
-    best = int(losses.argmin())
-    local = minimize_scalar(objective, method="bounded",
-                            bounds=(grid[max(0, best - 1)], grid[min(len(grid) - 1, best + 1)]),
-                            options={"xatol": 1e-8})
-    if not local.success:
-        raise ValueError("Calibration-only temperature search did not converge")
-    optimum = min([(losses[best], grid[best]), (local.fun, local.x)])
-    raw = probabilities(optimum[1])
-    iso = IsotonicRegression(out_of_bounds="clip", y_min=EPS, y_max=1 - EPS).fit(raw, y)
-    return dict(fit_split="val", fit_role="calibration", n_fit_orders=len(focal), n_fit_candidates=len(y),
-                tau=float(np.exp(optimum[1])), tau_search_bounds=list(TAU_LIMITS),
-                tau_at_search_boundary=bool(optimum[1] in (grid[0], grid[-1])), global_m=global_m,
-                m_by_observed={str(k): v for k, v in by_obs.items()},
-                isotonic_x=iso.X_thresholds_.tolist(), isotonic_y=iso.y_thresholds_.tolist(),
-                fit_raw_brier=float(optimum[0]))
-
-
-def hit_probs(logp, n_observed, fit):
-    raw = m_formula(logp, fit["m_by_observed"].get(str(n_observed), fit["global_m"]), fit["tau"])
-    return raw, np.interp(raw, fit["isotonic_x"], fit["isotonic_y"])
-
-
-def brier_ece(probs, labels):
-    probs, labels = np.concatenate(probs), np.concatenate(labels)
-    if (len(probs) != len(labels) or not len(probs) or not np.isfinite(probs).all()
-            or (probs < 0).any() or (probs > 1).any()):
-        raise ValueError("Invalid held-out calibration predictions")
-    bins = np.minimum((probs * 10).astype(int), 9)
-    # Weighted bin absolute deviations, using ten equal-width bins.
-    residuals = np.bincount(bins, weights=probs - labels, minlength=10)
-    return dict(brier=float(np.mean((probs - labels) ** 2)), ece=float(np.abs(residuals).sum() / len(probs)),
-                n_candidates=len(probs), n_bins=10)
 
 
 def topk(pool, logp):
@@ -508,9 +451,8 @@ def stage_paths(args, directory):
 
 
 def load_receipt(args, paths):
-    report = step7()["common"].read_json(paths["summary"])
-    if any(report.get(key) != value for key, value in identity(args).items()):
-        raise ValueError("Receipt doesn't match the requested probe")
+    report = read_receipt(paths["summary"])
+    validate_receipt(report, identity(args), context="Requested probe")
     return report
 
 
@@ -548,9 +490,8 @@ def run_hybrid(args, paths, staged, job_id):
     table, evidence = hybrid_analysis(args, pd.read_parquet(staged["slates"]), focal, test_hist,
                                       native_catalog(args), base_levels)
     guide.write_artifact(staged["table"], table)
-    guide.write_artifact(staged["summary"], dict(identity(args), **evidence, calibration=fit,
-                                                 test_calibration=test_probs, precision="bf16",
-                                                 slurm_job_id=job_id))
+    write_receipt(staged["summary"], dict(identity(args), **evidence, calibration=fit,
+                                         test_calibration=test_probs, precision="bf16", slurm_job_id=job_id))
     publish(staged, paths)
 
 
@@ -681,8 +622,8 @@ def run_cj(args, paths, staged, job_id, torch):
     table, slots, evidence = cj_analysis(args, pd.read_parquet(staged["slates"]), focal, test_hist, items, job_id)
     guide.write_artifact(staged["table"], table)
     guide.write_artifact(staged["slots"], slots)
-    guide.write_artifact(staged["summary"], dict(identity(args), **evidence, slurm_job_id=job_id,
-                                                 gpu_model=torch.cuda.get_device_name()))
+    write_receipt(staged["summary"], dict(identity(args), **evidence, slurm_job_id=job_id,
+                                         gpu_model=torch.cuda.get_device_name()))
     publish(staged, paths)
 
 
@@ -797,7 +738,7 @@ def run_timing(args, paths, staged, job_id, torch):
     settings = timing_settings(args, gpu.name)
     table, checks = timing_evidence(args, measured, measurements, settings)
     guide.write_artifact(staged["table"], table)
-    guide.write_artifact(staged["summary"], dict(
+    write_receipt(staged["summary"], dict(
         identity(args), **settings, slurm_job_id=job_id, n_full_orders=n_full, diagnostics=checks,
         torch_version=str(torch.__version__), cuda_version=torch.version.cuda, parameter_dtypes=dtypes,
         gpu_total_memory_bytes=gpu.total_memory, calibration=fit, sample_keys=sample_keys,

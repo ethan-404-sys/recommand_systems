@@ -4,21 +4,22 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import time
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import minimize_scalar
-from sklearn.isotonic import IsotonicRegression
 from threadpoolctl import threadpool_limits
 
 from slate_basket.analysis import guidebook_h1h2 as g
 from slate_basket.calibration.isotonic import HitProbabilityCalibrator
+from slate_basket.calibration.workflow import (
+    fit_train_expected_m_temperature, m_probabilities, require_calibration_rows,
+)
 from slate_basket.data.splits import verify_no_leakage
 from slate_basket.data.statistics import build_user_item_history, load_training_statistics
+from slate_basket.evaluation.receipts import read_receipt, validate_receipt, write_receipt
 from slate_basket.models.l0_frequency.tifu_knn import TIFUKNNRecommender
 from slate_basket.models.l3_rerank.coverage_greedy import coverage_greedy_select
 
@@ -132,14 +133,6 @@ def candidate_labels(rows):
     return labels
 
 
-def m_probabilities(centered_scores, m_hat, log_tau):
-    """Exact m-formula on row-centered scores; no tie-breaking perturbation."""
-    q = np.exp(centered_scores * np.exp(-log_tau))
-    q /= q.sum(axis=1, keepdims=True)
-    with np.errstate(divide="ignore"):
-        return -np.expm1(m_hat[:, None] * np.log1p(-q))
-
-
 def score_batches(rows, bank):
     for start in range(0, len(rows), BATCH):
         batch = rows.iloc[start:start + BATCH]
@@ -153,45 +146,11 @@ def score_batches(rows, bank):
 
 def fit_probability_mapping(cal, bank, estimator):
     g.require_metadata(cal, split="val", val_role="calibration", mask_id=g.MAIN)
-    if cal.empty or not cal["user_id"].is_unique:
-        raise ValueError("Probability fit requires unique calibration orders only")
-    raw = np.concatenate([scores for _, scores, _ in score_batches(cal, bank)]).astype(np.float64)
-    centered = raw - raw.max(axis=1, keepdims=True)
-    del raw
-    m_hat, labels = expected_m(cal, estimator), candidate_labels(cal)
-
-    def brier(log_tau):
-        error = m_probabilities(centered, m_hat, log_tau) - labels
-        return float(np.square(error, out=error).mean())
-
-    # Search in log-temperature, from effectively winner-only to nearly uniform.
-    # Refine every strict grid basin; the mixture of orders need not be unimodal.
-    gaps = -centered[centered < 0.0]
-    if gaps.size:
-        grid = np.linspace(np.log(gaps.min() / 50), np.log(gaps.max() * 1e4), 25)
-    else:
-        grid = np.array([0.0])
-    del gaps
-    loss = np.array([brier(t) for t in grid])
-    best = int(np.argmin(loss))
-    log_tau, fit_brier = float(grid[best]), float(loss[best])
-    for j in range(1, len(grid) - 1):
-        if loss[j] <= min(loss[j - 1], loss[j + 1]) and loss[j] < max(loss[j - 1], loss[j + 1]):
-            opt = minimize_scalar(brier, method="bounded", bounds=(grid[j - 1], grid[j + 1]),
-                                  options={"xatol": 1e-4})
-            if not opt.success:
-                raise ValueError(f"Temperature search failed: {opt.message}")
-            if opt.fun < fit_brier:
-                log_tau, fit_brier = float(opt.x), float(opt.fun)
-
-    raw_p = m_probabilities(centered, m_hat, log_tau)
-    iso = IsotonicRegression(out_of_bounds="clip", y_min=1e-7, y_max=1.0 - 1e-7)
-    iso.fit(raw_p.ravel(), labels.ravel())
-    return log_tau, iso, {
-        "tau": float(np.exp(log_tau)), "temperature_search_tau_bounds": np.exp(grid[[0, -1]]).tolist(),
-        "temperature_at_search_boundary": len(grid) > 1 and log_tau in (grid[0], grid[-1]),
-        "calibration_uncalibrated_brier": fit_brier, "n_calibration_candidates": int(labels.size),
-    }
+    require_calibration_rows(cal)
+    return fit_train_expected_m_temperature(
+        cal, np.concatenate([scores for _, scores, _ in score_batches(cal, bank)]),
+        expected_m(cal, estimator), candidate_labels(cal),
+    )
 
 
 class Reliability:
@@ -466,7 +425,7 @@ def run(root, dataset, seed):
     metrics = pd.DataFrame(rows).assign(dataset=dataset, seed=seed)
     g.write_artifact(paths["metrics"], metrics)
     g.write_artifact(paths["table7"], table7)
-    g.write_artifact(paths["summary"], {
+    write_receipt(paths["summary"], {
         "dataset": dataset, "seed": seed, "mask_id": g.MAIN, "pool_id": g.POOL, "pool_size": N, "k": K,
         "n_resamples": g.N_BOOT, "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
         "n_orders": {name: len(rows) for name, rows in cohorts.items()},
@@ -482,7 +441,7 @@ def run(root, dataset, seed):
         "explore_recall_scope": "test orders with at least one target absent from the user's train+val history",
         "artifacts": {name: stamp(root, paths[name], count) for name, count in
                       (("slates", len(stored)), ("metrics", len(metrics)), ("table7", len(table7)))},
-    })
+    }, overwrite=True)
 
 
 def stamp(root, path, count):
@@ -495,11 +454,9 @@ def verify(root, dataset, seed):
     import pyarrow.parquet as pq
 
     paths = destinations(root, dataset)
-    receipt = json.loads(paths["summary"].read_text(encoding="utf-8"))
-    for key, value in dict(dataset=dataset, seed=seed, k=K, pool_id=g.POOL, mask_id=g.MAIN,
-                           pool_size=N, n_resamples=g.N_BOOT).items():
-        if receipt[key] != value:
-            raise ValueError(f"{dataset}: invalid receipt {key}")
+    receipt = read_receipt(paths["summary"])
+    validate_receipt(receipt, dict(dataset=dataset, seed=seed, k=K, pool_id=g.POOL,
+                                   mask_id=g.MAIN, pool_size=N, n_resamples=g.N_BOOT), context=dataset)
     n = receipt["n_orders"]
     fit = receipt["calibration"]
     if (set(n) != set(HISTORIES) or min(n.values()) <= 0 or receipt["history"] != HISTORIES

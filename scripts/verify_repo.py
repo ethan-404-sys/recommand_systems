@@ -51,6 +51,7 @@ MAX_INDEX_BLOB_BYTES = 5 * 1024**2
 LARGE_BLOB_ALLOWLIST = frozenset()
 DYNAMIC_IMPORT_LIMIT = 36
 SCRIPT_LINE_BASELINES = {
+    "02_build_candidate_pools.py": 391,
     "11_run_l5_sharded_infer.py": 757,
     "12_run_l5_ablations.py": 1035,
     "13_run_sec9_robustness.py": 872,
@@ -58,7 +59,8 @@ SCRIPT_LINE_BASELINES = {
     "17_run_ar_mechanisms.py": 829,
     "18_run_sid_modality_and_fig10.py": 1119,
     "19_package_manuscript_assets.py": 712,
-    "21_run_l3xl5_and_cj_cd_probe.py": 876,
+    "20_run_tifu_cg_probe.py": 537,
+    "21_run_l3xl5_and_cj_cd_probe.py": 817,
     "23_stage_a_fetch_and_audit_datasets.py": 1610,
     "24_stage_b_pool_and_obs_sweep.py": 1066,
     "25_stage_b_rq5_plugins_and_speculative.py": 1206,

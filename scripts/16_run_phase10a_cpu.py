@@ -11,9 +11,12 @@ from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-COHORTS = {"instacart": 108_963, "online_retail_ii": 2_770, "complete_journey": 1_590}
-DISPLAY = {"instacart": "Instacart", "online_retail_ii": "Online Retail II",
-           "complete_journey": "Complete Journey"}
+sys.path.insert(0, str(ROOT / "src"))
+
+from slate_basket.data.registry import FROZEN_THREE_DATASETS, get_dataset_spec
+
+COHORTS = {name: get_dataset_spec(name).frozen_test_users for name in FROZEN_THREE_DATASETS}
+DISPLAY = {name: get_dataset_spec(name).display_name for name in FROZEN_THREE_DATASETS}
 BASE_SLATES = "slates_phase3_l4_main_N200_seed13.parquet"
 L5_SLATES = ("slates_l5_qwen1p5b_full_main_N200_seed13.parquet",
              "slates_l5_covrl_qwen1p5b_full_main_N200_seed13.parquet")
@@ -492,7 +495,6 @@ def main():
     if not os.environ.get("SLURM_JOB_ID"):
         raise SystemExit("Phase 10A analysis must run on a Slurm compute node")
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    sys.path.insert(0, str(ROOT / "src"))
     import matplotlib
     import torch
 

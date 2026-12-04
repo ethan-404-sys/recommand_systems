@@ -13,7 +13,11 @@ from time import perf_counter
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-COUNTS = {"complete_journey": 1590, "online_retail_ii": 2770, "instacart": 108963}
+
+from slate_basket.data.registry import get_dataset_spec
+
+COUNTS = {name: get_dataset_spec(name).frozen_test_users
+          for name in ("complete_journey", "online_retail_ii", "instacart")}
 MODES = ("pool_prefix", "rerank_perm", "calibration_arms")
 MASK, POOL, N, K, SEED = "half_basket_main", "main_N200", 200, 10, 13
 KEYS = ["split", "user_id", "order_id", "mask_id"]
