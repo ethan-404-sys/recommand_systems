@@ -70,3 +70,14 @@ def register_method_spec(spec: MethodSpec, *, registry: Mapping[str, MethodSpec]
     if spec.method_id in registry:
         raise ValueError(f"Method already registered: {spec.method_id}")
     return MappingProxyType({**registry, spec.method_id: spec})
+
+
+STAGE_C_METHOD_REGISTRY = register_method_spec(
+    _formal("tiger_next", "L4", "generative"), registry=MappingProxyType({})
+)
+STAGE_C_METHOD_REGISTRY = register_method_spec(
+    _formal("letter_tiger_next", "L4", "generative"), registry=STAGE_C_METHOD_REGISTRY
+)
+STAGE_C_METHOD_REGISTRY = register_method_spec(
+    _formal("sasrec_next", "L1", "independent"), registry=STAGE_C_METHOD_REGISTRY
+)

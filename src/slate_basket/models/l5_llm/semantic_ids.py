@@ -32,6 +32,34 @@ def _item_texts(items_df: pd.DataFrame, text_columns: Sequence[str] | None = Non
     ]
 
 
+AMAZON_ALLOWED_TEXT_COLS = ("title", "bullet_points", "description")
+_AMAZON_FORBIDDEN = re.compile(r"^(?:spec_|also_view|also_buy|also_bought|bought_together)|^(?:details|tech1|tech2)$", re.I)
+
+
+def strict_amazon_item_texts(items_df: pd.DataFrame) -> list[str]:
+    """Fail closed on oracle/graph columns; concatenate only approved Amazon text."""
+    forbidden = [col for col in items_df.columns if _AMAZON_FORBIDDEN.search(str(col))]
+    if forbidden:
+        raise ValueError(f"Forbidden Amazon model columns: {forbidden}")
+    columns = [col for col in AMAZON_ALLOWED_TEXT_COLS if col in items_df]
+    if items_df.columns.has_duplicates:
+        raise ValueError("Duplicate Amazon model columns")
+    if not columns:
+        raise ValueError("items dataframe has no approved Amazon text columns")
+
+    def clean(value):
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, (tuple, list)):
+            return " ".join(part for entry in value if (part := clean(entry)))
+        if pd.api.types.is_scalar(value) and pd.isna(value):
+            return ""
+        raise ValueError("Approved Amazon text columns must contain text, text sequences or null")
+
+    return [" | ".join(part for value in row if (part := clean(value)))
+            for row in items_df[columns].itertuples(index=False, name=None)]
+
+
 def encode_item_texts(
     items_df: pd.DataFrame,
     model_path: str | Path,
