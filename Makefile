@@ -1,26 +1,29 @@
 .PHONY: help sim prepare pools train slates diagnostics studies verify test lint
 
 PYTHON ?= .venv/bin/python
+export PYTHONPATH := src
 DATASET ?= complete_journey
 POOL_TAG ?= main_N200
 SEED ?= 13
 
 help:
-	@echo "Available targets (override DATASET=instacart|complete_journey, SEED=13):"
+	@echo "Phase 1 targets (override DATASET=instacart|complete_journey|online_retail_ii, POOL_TAG, SEED):"
 	@echo "  sim          Run Section 3 Gaussian-copula Monte Carlo simulation (Fig. 2)"
-	@echo "  prepare      Clean Instacart & Complete Journey, build splits, 3 holdout masks, train stats"
+	@echo "  prepare      Prepare Instacart, Complete Journey, and Online Retail II; write splits, masks, train stats"
 	@echo "  train        Train Phase 1 models (BCT, SASRec, Type-then-Item) strictly on train orders"
-	@echo "  pools        Build frozen shared candidate pool (N=200) and record per-order ceilings"
+	@echo "  pools        Build frozen N=200 pools and ceilings; refuses to replace existing outputs"
 	@echo "  slates       Calibrate/tune on disjoint val splits and generate stored slates (L0-L3, 10 methods)"
 	@echo "  diagnostics  Run mandatory Appendix C.1 checks (Recall-HR identity, prefix, pool integrity)"
 	@echo "  studies      Run Study 1 (RQ1) tables, bootstrap CIs, and Figures 4 & 5"
 	@echo "  test         Run unit and contract tests"
+	@echo "  verify       Run repository hygiene and the full test suite"
+	@echo "  lint         Run Ruff"
 
 sim:
 	$(PYTHON) scripts/00_run_simulation.py
 
 prepare:
-	$(PYTHON) scripts/01_prepare_data.py --datasets instacart complete_journey
+	$(PYTHON) scripts/01_prepare_data.py --datasets instacart complete_journey online_retail_ii
 
 train:
 	$(PYTHON) scripts/03_train_models.py --dataset $(DATASET) --seed $(SEED)

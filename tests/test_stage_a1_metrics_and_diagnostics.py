@@ -267,12 +267,14 @@ def build_fixture(root, dataset, *, probes):
 FIXTURE_COUNTS = dict.fromkeys(g.DATASETS, 8) | {"instacart_2k": 4}
 
 
-def run_cli(root, datasets, *, job="synthetic-test", counts=None, check=True):
+def run_cli(root, datasets, *, job="synthetic-test", counts=None, check=True, allow_partial_overwrite=False):
     env = dict(os.environ, SLURM_JOB_ID=job, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
     env.pop("PYTHONPATH", None)
     argv = [sys.executable, "-B", str(RUNNER), "--root", str(root), "--datasets", datasets]
     if counts is not None:
         argv.extend(["--fixture-cohort-counts", json.dumps(counts)])
+    if allow_partial_overwrite:
+        argv.append("--allow-partial-overwrite")
     return subprocess.run(argv, env=env, check=check, capture_output=True, text=True)
 
 
@@ -369,7 +371,11 @@ def test_stage_a_cli_end_to_end_stored_only_and_missing_probe_status(tmp_path):
     # Rebuild a stale index from per-dataset receipts, including legacy and missing-input status.
     index_path = stage / "stage_a1_receipt.json"
     index_path.write_text(json.dumps(dict(receipt, datasets={with_probes: receipt["datasets"][with_probes]})))
-    run_cli(tmp_path, with_probes, job="synthetic-subset-rerun", counts=FIXTURE_COUNTS)
+    before = {path.name: path.read_bytes() for path in stage.iterdir()}
+    refused = run_cli(tmp_path, with_probes, counts=FIXTURE_COUNTS, check=False)
+    assert refused.returncode != 0 and "--allow-partial-overwrite" in refused.stderr
+    assert {path.name: path.read_bytes() for path in stage.iterdir()} == before
+    run_cli(tmp_path, with_probes, job="synthetic-subset-rerun", counts=FIXTURE_COUNTS, allow_partial_overwrite=True)
     merged = json.loads(index_path.read_text())
     assert merged["receipt_version"] == 4
     assert merged["updated_datasets"] == [with_probes]

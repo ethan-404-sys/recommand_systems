@@ -307,9 +307,6 @@ def analyze_dataset(dataset):
         transactions = pd.read_csv(ROOT / "data/raw/complete_journey/transaction_data.csv",
                                    usecols=["household_key", "BASKET_ID", "PRODUCT_ID", "QUANTITY", "SALES_VALUE"])
         unit, u_summary = h4.train_unit_prices(transactions, orders, items)
-        valid_train_ids = set(
-            transactions.loc[transactions["QUANTITY"].gt(0) & transactions["SALES_VALUE"].gt(0), "PRODUCT_ID"]
-        )
         orig_by_idx = dict(zip(items["item_idx"], items["orig_product_id"], strict=True))
         train_keys_set = set(zip(orders.loc[orders["split"].eq("train"), "user_id"].astype(str),
                                  orders.loc[orders["split"].eq("train"), "order_id"].astype(str)))

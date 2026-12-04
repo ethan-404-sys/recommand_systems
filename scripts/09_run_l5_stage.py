@@ -53,7 +53,17 @@ def load_category_names(dataset: str, items_df: pd.DataFrame, raw_dir: Path) -> 
     raw_dir = Path(raw_dir)
     if (raw_dir / dataset).is_dir():
         raw_dir /= dataset
-    if dataset == "instacart":
+    raw_root = raw_dir.parent if raw_dir.name == dataset else raw_dir
+    processed_names = raw_root.parent / "processed" / dataset / "category_names.parquet"
+    if processed_names.is_file():
+        pairs = pd.read_parquet(processed_names, columns=["category_id", "category_name"]).rename(
+            columns={"category_name": "name"},
+        )
+        if not set(items_df["category_id"]) <= set(pairs["category_id"]):
+            raise ValueError(f"Incomplete processed category taxonomy: {processed_names}")
+    elif dataset == "hm_fashion":
+        raise FileNotFoundError(f"Run H&M preparation to create {processed_names}")
+    elif dataset == "instacart":
         # datasets.load_instacart stores aisle_id directly, without factorizing.
         aisles = pd.read_csv(raw_dir / "aisles.csv").set_index("aisle_id", verify_integrity=True)
         pairs = pd.DataFrame({"category_id": items_df["category_id"].unique()})

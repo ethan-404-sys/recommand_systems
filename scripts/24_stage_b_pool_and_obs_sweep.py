@@ -80,6 +80,8 @@ def prior_script(name):
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--dataset", default="instacart")
+    p.add_argument("--pool-tag", choices=("main_N200", "nobct_N200"), default="main_N200",
+                   help="Retrieval family; nobct_N200 also drops BCT scoring arms and uses pool-order SID fallback")
     p.add_argument("--seed", type=int, choices=(SEED,), default=SEED)
     p.add_argument("--study", choices=("all", "pool", "observed"))
     p.add_argument("--pool-family", choices=("both", "fresh", "prefix"), default="both")
@@ -218,13 +220,16 @@ class Retriever:
         top_n = min(n + 50, self.stats.n_items - max(map(len, observed)))
         if top_n < n:
             raise ValueError(f"Catalog too small for exact N={n} observed-excluded pools")
-        top, scores = self.bct.topk_catalog_batch(hists, observed, top_n=top_n, batch_size=self.batch_size)
-        if (top.shape != (len(frame), top_n) or scores.shape != top.shape
-                or not np.isfinite(scores).all() or np.any(top < 0) or np.any(top >= self.stats.n_items)):
-            raise ValueError("Invalid seed-13 BCT retrieval scores")
+        top, scores = [None] * len(frame), [None] * len(frame)
+        if self.bct is not None:
+            top, scores = self.bct.topk_catalog_batch(hists, observed, top_n=top_n, batch_size=self.batch_size)
+            if (top.shape != (len(frame), top_n) or scores.shape != top.shape
+                    or not np.isfinite(scores).all() or np.any(top < 0) or np.any(top >= self.stats.n_items)):
+                raise ValueError("Invalid seed-13 BCT retrieval scores")
         result = []
         for h, o, e, items, logits in zip(hists, observed, exclude, top, scores, strict=True):
-            validate_pool(items, o, top_n)
+            if items is not None:
+                validate_pool(items, o, top_n)
             blocked = set(e)
             # Use O1 as the only retrieval signal for the common probe; O2/O3
             # are used solely as exclusions. Overfetch before the projection.
@@ -257,21 +262,22 @@ def common_probe(masks, retriever, n):
 
 def pool_panels(args, test, cal, retriever):
     fresh500 = None
+    methods = tuple(m for m in POOL_METHODS if args.pool_tag != "nobct_N200" or m not in (BCT, CG))
     if args.pool_family != "prefix":
         for n in SIZES:
             paired = (retriever.build(test, n), retriever.build(cal, n))
             if n == 500:
                 fresh500 = paired
-            yield Panel(f"fresh_{n}", "fresh", n, *paired, POOL_METHODS)
+            yield Panel(f"fresh_{n}", "fresh", n, *paired, methods)
     if args.pool_family != "fresh":
         if fresh500 is None:
             fresh500 = (retriever.build(test, 500), retriever.build(cal, 500))
         for n in SIZES[:-1]:
             pair = [f.assign(candidate_pool=f["candidate_pool"].map(lambda pool: prefix_pool(pool, n)))
                     for f in fresh500]
-            yield Panel(f"prefix_{n}", "prefix", n, *pair, POOL_METHODS)
+            yield Panel(f"prefix_{n}", "prefix", n, *pair, methods)
         if args.pool_family == "prefix":
-            yield Panel("fresh_500", "fresh", 500, *fresh500, POOL_METHODS)
+            yield Panel("fresh_500", "fresh", 500, *fresh500, methods)
 
 
 def observed_panels(args, test_orders, cal_orders, retriever):
@@ -279,6 +285,8 @@ def observed_panels(args, test_orders, cal_orders, retriever):
     if test.empty:
         raise ValueError("The locked cohort has no test baskets with at least four distinct items")
     methods = RETRAIN_METHODS if args.obs_mode == "retrain_variable" else OBS_METHODS
+    if args.pool_tag == "nobct_N200":
+        methods = tuple(m for m in methods if m not in (BCT, CG))
     cal = None
     if args.obs_mode == "frozen":
         eligible = cal_orders.loc[cal_orders["items"].map(len).gt(max(COUNTS))]
@@ -388,6 +396,8 @@ class Models:
         if method in self.tiger:
             return self.tiger[method].generate_slates_batch(hist, obs, pools, k=K, batch_size=bs)[0], None
         if method in self.sid:
+            if bct_scores is None:
+                bct_scores = [np.zeros(len(pool)) for pool in pools]  # Stable ties preserve pool order.
             return self.sid[method].generate_slates_batch(hist, obs, pools, bct_scores, k=K)
         raise ValueError(f"No generator for {method}")
 
@@ -462,7 +472,7 @@ def make_slates(args, panel, models, maps, sync):
     for source, consumers in {
         BCT: (BCT, CG, *SID_METHODS), TIFU: (TIFU, TIFU_CG), EXACT: (EXACT, EXACT_CG), STATIC: (STATIC,),
     }.items():
-        if set(consumers).intersection(methods):
+        if set(consumers).intersection(methods) and not (source == BCT and args.pool_tag == "nobct_N200"):
             chunks, times[source] = timed(lambda sub: checked_scores(
                 models.score(source, frame.iloc[sub], "test", hists[sub], obs[sub], pools[sub]), pools[sub],
             ), 1 if source == EXACT else args.batch_size)
@@ -508,7 +518,7 @@ def make_slates(args, panel, models, maps, sync):
                 ), args.sid_batch_size if method in SID_METHODS else args.batch_size)
             chunks = [slates for slates, _ in batches]
             if method in SID_METHODS:
-                elapsed += times[BCT]
+                elapsed += times.get(BCT, 0)
                 audit = [row for _, batch_audit in batches for row in batch_audit]
         slates = [slate for batch in chunks for slate in batch]
         if len(slates) != len(frame) or (audit is not None and len(audit) != len(frame)):
@@ -575,7 +585,10 @@ def contrasts(scored, *, n_resamples=BOOTSTRAPS):
     for n in SIZES[:-1]:
         left, right = f"prefix_{n}", f"fresh_{n}"
         if left in scored and right in scored:
-            pairs.extend(("fresh_vs_prefix", m, left, right, m, m) for m in POOL_METHODS)
+            methods = set(scored[left]["method"])
+            if methods != set(scored[right]["method"]):
+                raise ValueError(f"Unpaired methods in {left} and {right}")
+            pairs.extend(("fresh_vs_prefix", m, left, right, m, m) for m in POOL_METHODS if m in methods)
     for name, frame in scored.items():
         if V_TIGER in set(frame["method"]):
             design = name.rsplit("_", 1)[0]
@@ -620,12 +633,15 @@ def run_name(args):
         scope.append(args.pool_family)
     if args.study in ("observed", "all"):
         scope.extend((args.obs_target, args.obs_mode))
+    if args.pool_tag != "main_N200":
+        scope.append(args.pool_tag)
     return "_".join((f"seed{SEED}", args.study, *scope, args.run_tag))
 
 
 def category_names(args, items):
-    if args.category_names is not None:
-        names = pd.read_parquet(require_file(args.category_names), columns=["category_id", "category_name"])
+    processed = ROOT / "data/processed" / args.dataset / "category_names.parquet"
+    if args.category_names is not None or processed.is_file():
+        names = pd.read_parquet(require_file(args.category_names or processed), columns=["category_id", "category_name"])
         col = "category_name"
     elif args.dataset in ("instacart", "complete_journey", "online_retail_ii"):
         return prior_script("09_run_l5_stage.py")["load_category_names"](
@@ -664,9 +680,11 @@ def tiger_tuning_data(train, tuning_masks, tuning_users):
     ids = sorted(tuning_users["user_id"].astype(str))
     if len(ids) > 4000:
         ids = np.random.default_rng(202604).choice(ids, size=4000, replace=False).tolist()
-    rows = tuning_masks.loc[tuning_masks["user_id"].isin(ids)]
-    history = build_user_item_history(train.loc[train["user_id"].isin(ids)], False)
-    return ([history.get(u, {}) for u in rows["user_id"]], rows["observed_items"].tolist(),
+    rows = tuning_masks.loc[tuning_masks["user_id"].astype(str).isin(ids)]
+    train_ids = train["user_id"].astype(str)
+    keep = train_ids.isin(ids)
+    history = build_user_item_history(train.loc[keep, ["split", "items"]].assign(user_id=train_ids[keep]), False)
+    return ([history.get(u, {}) for u in rows["user_id"].astype(str)], rows["observed_items"].tolist(),
             rows["target_items"].tolist())
 
 
@@ -826,7 +844,9 @@ def load_experiment(args):
         manifest = ROOT / "outputs/slates/instacart/probes/exact4tok_scores_out_of_pilot2k.parquet"
     if manifest is not None:
         require_file(manifest)
-    bct_path = require_file(checkpoints / f"bct{seed_file}")
+    bct_path = checkpoints / f"bct{seed_file}" if args.pool_tag == "main_N200" else None
+    if bct_path is not None and not bct_path.is_file():
+        raise FileNotFoundError(f"Stage B1 main_N200 retrieval requires {bct_path}; use --pool-tag nobct_N200 for no BCT")
     tiger_path = require_file(checkpoints / f"tiger_set{seed_file}")
     frozen = args.obs_mode == "frozen"
     ar_path = require_file(checkpoints / f"ar_gen{seed_file}") if frozen else None
@@ -887,7 +907,7 @@ def load_experiment(args):
         "test": build_user_item_history(orders.loc[orders["user_id"].isin(test_orders["user_id"])], True),
         "val": build_user_item_history(orders.loc[orders["user_id"].isin(cal_users)], False),
     }
-    bct = BCTRecommender.load(bct_path, device="cuda")
+    bct = BCTRecommender.load(bct_path, device="cuda") if bct_path is not None else None
     tiger = TIGERSetRecommender.load(tiger_path, device="cuda" if frozen else "cpu")
     ar = ARGenRecommender.load(ar_path, device="cuda") if frozen else None
     if any(m.seed != SEED or m.n_items != len(items) for m in (bct, tiger, ar) if m is not None):
@@ -963,6 +983,7 @@ def run(args, experiment, slates_dir, tables_dir, sync):
     report = dict(dataset=args.dataset, status="ok", seed=SEED, mask_seed=MASK_SEED, k=K,
                   n_bootstrap=BOOTSTRAPS, max_orders=args.max_orders, n_locked_orders=len(e.test_orders),
                   study=args.study, pool_family=args.pool_family, obs_target=args.obs_target, obs_mode=args.obs_mode,
+                  pool_tag=args.pool_tag, sid_fallback="pool order" if args.pool_tag == "nobct_N200" else "BCT",
                   sid_repetition_penalty=1.0, exact_chunk_size=args.exact_chunk_size,
                   batch_size=args.batch_size, sid_batch_size=args.sid_batch_size,
                   latency_definition="synchronized inference ms/order (amortized within batch); excludes retrieval, "

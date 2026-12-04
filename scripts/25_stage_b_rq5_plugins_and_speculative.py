@@ -29,6 +29,7 @@ from slate_basket.calibration.isotonic import HitProbabilityCalibrator, raw_hit_
 from slate_basket.data.statistics import load_training_statistics
 from slate_basket.evaluation.metrics import catcov_at_k, ndcg_at_k, recall_at_k
 from slate_basket.evaluation.slate_store import save_slates
+from slate_basket.io import atomic_write_json
 from slate_basket.models.l5_llm import rq5_plugins as rq5
 
 K = 10
@@ -52,14 +53,15 @@ PILOT_METHOD = "arm_d_exact4tok_noprefix_rep1p0"
 @dataclass(frozen=True)
 class Request:
     split: str
-    user_id: str
-    order_id: str
+    user_id: str | int
+    order_id: str | int
     observed: tuple[int, ...]
     pool: tuple[int, ...]
 
 
 def request(row):
-    return Request(row.split, row.user_id, row.order_id, tuple(map(int, row.observed_items)),
+    user, order = (int(key) if isinstance(key, np.integer) else key for key in (row.user_id, row.order_id))
+    return Request(row.split, user, order, tuple(map(int, row.observed_items)),
                    tuple(map(int, row.candidate_pool)))
 
 
@@ -67,7 +69,7 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--dataset", default="instacart")
     p.add_argument("--cohort", choices=("out_of_pilot2k", "full"))
-    p.add_argument("--pool-tag", default="main_N200")
+    p.add_argument("--pool-tag", default="main_N200", help="Frozen pool identity, e.g. main_N200 or nobct_N200")
     p.add_argument("--pool-path", type=Path, help="Optional path to a frozen alternate pool")
     p.add_argument("--seed", type=int, default=13)
     p.add_argument("--tasks", help="Explicit comma-separated task subset; use one per default-walltime Slurm job")
@@ -76,7 +78,8 @@ def parse_args(argv=None):
     p.add_argument("--rerank-orders", type=int, default=256)
     p.add_argument("--warmup-orders", type=int, default=8)
     p.add_argument("--calibration-orders", type=int, default=1000)
-    p.add_argument("--selection-orders", type=int, default=1000)
+    p.add_argument("--tuning-orders", "--selection-orders", type=int, default=1000,
+                   help="Tuning-only routing fit order cap; --selection-orders is a legacy alias")
     p.add_argument("--draft-temperature", type=float, default=1.0)
     p.add_argument("--diagnostic-temperature", type=float, default=0.0)
     p.add_argument("--routing-budget", type=float, default=0.10)
@@ -88,6 +91,7 @@ def parse_args(argv=None):
     p.add_argument("--sid-checkpoint", type=Path)
     p.add_argument("--run-tag", default="stage_b2")
     p.add_argument("--no-anchor-cache", action="store_true")
+    p.add_argument("--overwrite-task", action="store_true", help="Replace an already successful task receipt")
     p.add_argument("--require-gpu-substring", default="", help="Optional case-insensitive GPU model filter")
     p.add_argument("--synthetic", action="store_true", help="CPU fixture; no repository data or models")
     p.add_argument("--output-root", type=Path, help="Isolated synthetic fixture workspace only")
@@ -103,7 +107,7 @@ def parse_args(argv=None):
             p.error("Dataset, pool tag, and run tag must be simple path components")
     if args.synthetic != (args.output_root is not None):
         p.error("--synthetic requires --output-root; real output paths are fixed")
-    if (min(args.rerank_orders, args.warmup_orders, args.calibration_orders, args.selection_orders,
+    if (min(args.rerank_orders, args.warmup_orders, args.calibration_orders, args.tuning_orders,
             args.exact_batch, args.orders if args.orders is not None else 1) < 1
             or args.tournament_chunk_size < 2 * K or args.seed < 0 or args.speculative_orders < 0
             or (args.orders is not None and args.speculative_orders > args.orders and "speculative" in args.tasks)):
@@ -201,16 +205,16 @@ def frozen_cohorts(args):
         val = read_masks(proc, "val").merge(users, on="user_id", how="left", validate="one_to_one")
         if val["val_role"].isna().any():
             raise ValueError("Validation masks lack a user's assigned role")
-        for role, cap in (("calibration", args.calibration_orders), ("selection", args.selection_orders)):
-            if role == "selection" and "shortlist_routing" not in args.tasks:
+        for role, cap in (("calibration", args.calibration_orders), ("tuning", args.tuning_orders)):
+            if role == "tuning" and "shortlist_routing" not in args.tasks:
                 continue
             eligible = val.loc[val["val_role"].eq(role)]
             tables[role] = ordered(eligible.sample(n=min(len(eligible), cap), random_state=args.seed))
     for name, focal in tables.items():
         tables[name] = attach_pools(args, path, focal)
         validate_focal(tables[name], "test" if name == "warmup" else name)
-    if "selection" in tables and set(tables["selection"]["user_id"]) & set(tables["calibration"]["user_id"]):
-        raise ValueError("Selection and calibration users overlap")
+    if "tuning" in tables and set(tables["tuning"]["user_id"]) & set(tables["calibration"]["user_id"]):
+        raise ValueError("Tuning and calibration users overlap")
     return tables, proc, path
 
 
@@ -248,8 +252,8 @@ def route_one(fit, features):
 
 
 def fit_route(rows, feature_fn, stored, cats, budget):
-    """Predeclared Stage A1 ex-ante features; choose a selection-only CatCov stump."""
-    validate_focal(rows, "selection")
+    """Fit a CatCov stump on tuning users using predeclared ex-ante features."""
+    validate_focal(rows, "tuning")
     arms = (CHEAP, EXACT_CG)
     keys = guide.index_of(rows)
     lists = [stored.loc[stored["method"].eq(method)].set_index(KEYS).loc[keys, "slate"] for method in arms]
@@ -261,8 +265,8 @@ def fit_route(rows, feature_fn, stored, cats, budget):
     x, gains = pd.DataFrame(features, columns=FEATURES), np.asarray(gains)
     if not np.isfinite(x.to_numpy()).all():
         raise ValueError("Missing or nonfinite Stage A1 ex-ante feature")
-    fit = dict(feature="never", direction="none", threshold=0.0, selection_gain=0.0,
-               n_routed=0, n_orders=len(rows), budget=budget, fit_split="val", fit_role="selection",
+    fit = dict(feature="never", direction="none", threshold=0.0, tuning_gain=0.0,
+               n_routed=0, n_orders=len(rows), budget=budget, fit_split="val", fit_role="tuning",
                objective="CatCov@10", cheap=CHEAP, expensive=EXACT_CG)
     limit = min(int(budget * len(gains) + 1e-12), len(gains) - 1)
     for name in FEATURES:
@@ -273,9 +277,9 @@ def fit_route(rows, feature_fn, stored, cats, budget):
             # Thresholds cannot split ties. Order-independent decisions at test time.
             for n in range(1, limit + 1):
                 threshold = values[order[n - 1]]
-                if threshold != values[order[n]] and cumulative[n - 1] / len(gains) > fit["selection_gain"]:
+                if threshold != values[order[n]] and cumulative[n - 1] / len(gains) > fit["tuning_gain"]:
                     fit.update(feature=name, direction=direction, threshold=float(threshold), n_routed=n,
-                               selection_gain=float(cumulative[n - 1] / len(gains)))
+                               tuning_gain=float(cumulative[n - 1] / len(gains)))
     return fit
 
 
@@ -309,7 +313,11 @@ class LiveServices:
         self.item_tokens = {}
         self.bct_path = ROOT / "outputs/checkpoints" / args.dataset / f"bct_seed{args.seed}.pt"
         self.bct = None
-        if set(args.tasks) & {"speculative", "shortlist_routing", "position_debias"}:
+        bct_tasks = set(args.tasks) & {"speculative", "shortlist_routing", "position_debias"}
+        if bct_tasks:
+            if not self.bct_path.is_file():
+                raise FileNotFoundError(f"BCT arms in {', '.join(sorted(bct_tasks))} require {self.bct_path}; "
+                                        "select --tasks beam to run without a BCT checkpoint")
             self.bct = BCTRecommender.load(self.bct_path, device="cuda")
             if self.bct.n_items != len(self.items) or self.bct.seed != args.seed:
                 raise ValueError("BCT checkpoint catalog/seed mismatch")
@@ -599,12 +607,12 @@ def top(scored):
     return [x.item for x in scored[:K]]
 
 
-def bench_sid(args, task, svc, tables, cache, selection_path=None):
+def bench_sid(args, task, svc, tables, cache, tuning_path=None):
     checkpoint = "synthetic SID" if args.synthetic else str(args.sid_checkpoint.resolve())
     bct_path = "synthetic BCT" if args.synthetic else str(svc.bct_path.resolve())
     precision = sid_dtype(args)
     focal = tables["test"]
-    calibration, policy, selection_checks = {}, {}, {}
+    calibration, policy, tuning_checks = {}, {}, {}
 
     def make_decode(temp, predictor=None):
         def run(r, rng):
@@ -709,15 +717,15 @@ def bench_sid(args, task, svc, tables, cache, selection_path=None):
         def cheap(r, _rng):
             return Result(rq5.shortlist_candidates(r.pool, svc.draft("BCT", r), K, K))
 
-        selection = tables["selection"]
+        tuning = tables["tuning"]
         controls = [llm(CHEAP, cheap, "L1", bct_path), llm(EXACT_CG, exact_cg, "L3xL5")]
-        fit_rows = measure(args, svc, selection, selection.iloc[:0], controls)
-        fit_rows["val_role"] = "selection"
-        save_slates(fit_rows, selection_path)
-        fit_stored = pd.read_parquet(selection_path)
-        guide.require_metadata(fit_stored, split="val", val_role="selection")
-        selection_checks = validate_stored(fit_stored, selection, [arm.name for arm in controls])
-        policy = fit_route(selection, svc.routing_features, fit_stored, svc.cats, args.routing_budget)
+        fit_rows = measure(args, svc, tuning, tuning.iloc[:0], controls)
+        fit_rows["val_role"] = "tuning"
+        save_slates(fit_rows, tuning_path)
+        fit_stored = pd.read_parquet(tuning_path)
+        guide.require_metadata(fit_stored, split="val", val_role="tuning")
+        tuning_checks = validate_stored(fit_stored, tuning, [arm.name for arm in controls])
+        policy = fit_route(tuning, svc.routing_features, fit_stored, svc.cats, args.routing_budget)
 
         def routing(r, rng):
             routed = route_one(policy, svc.routing_features(r))
@@ -728,7 +736,7 @@ def bench_sid(args, task, svc, tables, cache, selection_path=None):
         arms.append(llm(CHEAP, cheap, "L1", bct_path))
         arms.append(llm(ROUTED, routing, "Routing", f"{checkpoint} + {bct_path}"))
     return measure(args, svc, focal, tables["warmup"], arms), dict(
-        calibration=calibration, routing=policy, selection_appendix_c1=selection_checks,
+        calibration=calibration, routing=policy, tuning_appendix_c1=tuning_checks,
         anchor_cache=dict(enabled=cache.enabled, activity=cache.counts),
     )
 
@@ -1030,7 +1038,7 @@ def fixture_cohorts(args):
     full = frame(max(args.orders or 4, args.rerank_orders) + args.warmup_orders, "test")
     test, warmup = split_cohorts(args, full, args.output_root)
     return dict(test=test, warmup=warmup, calibration=frame(4, "calibration"),
-                selection=frame(4, "selection"))
+                tuning=frame(4, "tuning"), selection=frame(4, "selection"))
 
 
 def _stem(args):
@@ -1043,7 +1051,7 @@ def identity(args, pool_path):
         synthetic=args.synthetic, pool_path=str(pool_path.resolve()) if pool_path else "synthetic fixture",
         batch=1, k=K, warmup_orders=args.warmup_orders, measured_order_cap=args.orders,
         rerank_orders=args.rerank_orders, calibration_order_cap=args.calibration_orders,
-        selection_order_cap=args.selection_orders, target_temperature=1.0, draft_temperature=args.draft_temperature,
+        tuning_order_cap=args.tuning_orders, target_temperature=1.0, draft_temperature=args.draft_temperature,
         diagnostic_temperature=args.diagnostic_temperature, routing_budget=args.routing_budget,
         exact_branch_batch=args.exact_batch, repetition_penalty=1.0, beam_widths=list(BEAMS),
         shortlist_sizes=list(SHORTLISTS), rotations=4, tournament_chunk_size=args.tournament_chunk_size,
@@ -1058,9 +1066,26 @@ def output_dirs(args):
     return root, root / "outputs/tables/stage_b", root / "outputs/slates" / args.dataset / "stage_b"
 
 
-def publish_task(args, task, rows, focal, svc, evidence, study, selection_path=None):
+def check_task_overwrite(args, receipt, task):
+    if receipt.is_file():
+        merged = json.loads(receipt.read_text())
+        legacy = merged["tasks"].get("shortlist_routing")
+        if (legacy is not None and (legacy.get("routing") or {}).get("fit_role") != "tuning"
+                and not (task == "shortlist_routing" and args.overwrite_task)):
+            raise ValueError(f"Legacy shortlist_routing in {receipt}; rerun --tasks shortlist_routing --overwrite-task with a tuning fit")
+        if merged["tasks"].get(task, {}).get("status") == "ok" and not args.overwrite_task:
+            raise FileExistsError(f"Task {task} is already successful in {receipt}; pass --overwrite-task")
+        return merged
+    return None
+
+
+def publish_task(args, task, rows, focal, svc, evidence, study, tuning_path=None):
     """Publish immutable task artifacts, then atomically merge their receipt pointer."""
+    if task == "shortlist_routing" and evidence.get("routing", {}).get("fit_role") != "tuning":
+        raise ValueError("Refusing to publish shortlist_routing without a tuning fit")
     root, tables, slates = output_dirs(args)
+    receipt = tables / f"{_stem(args)}_receipt.json"
+    check_task_overwrite(args, receipt, task)
     for directory in (tables, slates):
         directory.mkdir(parents=True, exist_ok=True)
     # mkdtemp's suffix is only a unique publication token (no content digests).
@@ -1090,10 +1115,9 @@ def publish_task(args, task, rows, focal, svc, evidence, study, selection_path=N
         if frame.isna().any().any() or not np.isfinite(frame.select_dtypes(include="number").to_numpy()).all():
             raise ValueError(f"Nonfinite B2 table: {path.name}")
         guide.write_artifact(path, frame, exclusive=True)
-    if selection_path is not None:
-        files["selection_slates"] = slates / (table_dir.name + "_selection.parquet")
-        os.link(selection_path, files["selection_slates"])
-    receipt = tables / f"{_stem(args)}_receipt.json"
+    if tuning_path is not None:
+        files["tuning_slates"] = slates / (table_dir.name + "_tuning.parquet")
+        os.link(tuning_path, files["tuning_slates"])
     passed = evidence.get("speculative_t0_exact_parity_passed", True)
     dtype = sid_dtype(args)
     if task == "position_debias":
@@ -1107,9 +1131,12 @@ def publish_task(args, task, rows, focal, svc, evidence, study, selection_path=N
                   **evidence)
     with receipt.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if receipt.is_file():
-            merged = json.loads(receipt.read_text())
-            if merged["receipt_version"] != 2 or merged["study"] != study:
+        merged = check_task_overwrite(args, receipt, task)
+        if merged is not None:
+            old_study = merged["study"]
+            if "selection_order_cap" in old_study and "tuning_order_cap" not in old_study:
+                old_study["tuning_order_cap"] = old_study.pop("selection_order_cap")
+            if merged["receipt_version"] != 2 or old_study != study:
                 raise ValueError("Conflicting run configuration; choose a fresh --run-tag")
         else:
             merged = dict(receipt_version=2, study=study, tasks={}, notes=dict(
@@ -1153,7 +1180,7 @@ def publish_task(args, task, rows, focal, svc, evidence, study, selection_path=N
             for name in TASKS if name in merged["tasks"]
         ], ignore_index=True), exclusive=True)
         merged["head_to_head"] = str(overview.relative_to(root))
-        guide.write_artifact(receipt, merged)
+        atomic_write_json(receipt, merged, allow_nan=False)
     print(f"{task}: Appendix C.1 PASS; receipt {receipt}", flush=True)
     if not passed:
         raise RuntimeError(f"Speculative T=0 exact slate parity failed; see {receipt}")
@@ -1162,6 +1189,8 @@ def publish_task(args, task, rows, focal, svc, evidence, study, selection_path=N
 
 def main(argv=None):
     args = parse_args(argv)
+    for task in args.tasks:
+        check_task_overwrite(args, output_dirs(args)[1] / f"{_stem(args)}_receipt.json", task)
     if args.synthetic:
         if args.output_root.resolve() == ROOT:
             raise ValueError("The synthetic fixture requires an isolated workspace outside the repository root")
@@ -1188,7 +1217,7 @@ def main(argv=None):
                 staging = TemporaryDirectory(dir=slate_dir)
             with staging as directory:
                 focal = tables["test"]
-                selection_path = Path(directory) / "selection.parquet" if directory else None
+                tuning_path = Path(directory) / "tuning.parquet" if directory else None
                 if task == "position_debias":
                     svc.free_sid()
                     focal = focal.iloc[:args.rerank_orders]
@@ -1198,8 +1227,8 @@ def main(argv=None):
                         focal = focal.iloc[:args.speculative_orders]
                     svc.load_sid()
                     cache = AnchorCache(args, svc, pool_path)
-                    rows, evidence = bench_sid(args, task, svc, {**tables, "test": focal}, cache, selection_path)
-                publish_task(args, task, rows, focal, svc, evidence, study, selection_path)
+                    rows, evidence = bench_sid(args, task, svc, {**tables, "test": focal}, cache, tuning_path)
+                publish_task(args, task, rows, focal, svc, evidence, study, tuning_path)
 
 
 if __name__ == "__main__":

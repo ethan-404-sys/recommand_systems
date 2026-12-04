@@ -800,7 +800,7 @@ def bench_runners(args, items, sample, reference):
         rec = fp32_recommender(cls.load(path, device="cuda"))
         random = np.random.default_rng(args.seed)
 
-        def call(row):
+        def call(row, rec=rec, method=method):
             kwargs = {"seed": int(random.integers(2**63))} if method == "DMSG-H" else {}
             result = rec.generate_slates_batch([histories[row.user_id]], [row.observed_items], [row.candidate_pool],
                                                k=K, batch_size=1, **kwargs)

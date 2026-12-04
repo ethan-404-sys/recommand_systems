@@ -8,6 +8,8 @@ import numpy as np
 import pandas as pd
 from scipy import sparse
 
+from slate_basket.io import atomic_output_path
+
 
 @dataclass
 class TrainingStatistics:
@@ -73,15 +75,12 @@ def build_training_statistics(
 def save_training_statistics(stats: TrainingStatistics, out_dir: Path) -> None:
     """Persist training-only statistics to disk."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        out_dir / "train_stats.npz",
-        n_train_orders=np.array([stats.n_train_orders], dtype=np.int64),
-        n_items=np.array([stats.n_items], dtype=np.int64),
-        item_order_counts=stats.item_order_counts,
-        item_prob=stats.item_prob,
-        high_pop_mask=stats.high_pop_mask,
-    )
-    sparse.save_npz(out_dir / "train_cooc.npz", stats.cooc_matrix)
+    with atomic_output_path(out_dir / "train_stats.npz") as staged:
+        np.savez_compressed(staged, n_train_orders=np.array([stats.n_train_orders], dtype=np.int64),
+                            n_items=np.array([stats.n_items], dtype=np.int64), item_order_counts=stats.item_order_counts,
+                            item_prob=stats.item_prob, high_pop_mask=stats.high_pop_mask)
+    with atomic_output_path(out_dir / "train_cooc.npz") as staged:
+        sparse.save_npz(staged, stats.cooc_matrix)
 
 
 def load_training_statistics(in_dir: Path) -> TrainingStatistics:

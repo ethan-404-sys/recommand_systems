@@ -413,7 +413,7 @@ class BCTRecommender(SlateRecommender):
 
         scheduler = torch.optim.lr_scheduler.LambdaLR(opt, _lr_lambda)
 
-        use_full_sm = self.cfg.use_full_softmax or self.device.type == "cuda"
+        use_full_sm = bool(self.cfg.use_full_softmax)
         use_amp = self._use_amp()
         pad_id = self.model.pad_id
 

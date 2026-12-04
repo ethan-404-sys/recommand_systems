@@ -50,6 +50,14 @@ def test_taxonomy_normalizes_and_disambiguates_labels(tmp_path):
         stage.load_category_names("instacart", pd.DataFrame({"category_id": [123]}), tmp_path)
 
 
+def test_hm_taxonomy_reads_processed_names_without_raw_files(tmp_path):
+    raw = tmp_path / "data/raw"
+    path = raw.parent / "processed/hm_fashion/category_names.parquet"
+    path.parent.mkdir(parents=True)
+    pd.DataFrame({"category_id": [82], "category_name": [" Short   sleeve "]}).to_parquet(path, index=False)
+    assert stage.load_category_names("hm_fashion", pd.DataFrame({"category_id": [82]}), raw) == {82: "Short sleeve"}
+
+
 @pytest.fixture
 def catalog_cohort():
     users = pd.DataFrame({

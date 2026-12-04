@@ -24,8 +24,12 @@ from typing import Any, Mapping
 
 import numpy as np
 import pandas as pd
+from pyarrow import ArrowException
+from pyarrow import compute as pc
+import pyarrow.parquet as pq
 
 from slate_basket.data.datasets import SUPPORTED_DATASETS
+from slate_basket.io import atomic_write_json
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _DIGEST_METHODS = (
@@ -38,10 +42,33 @@ PHASE3_L4_ADDITIONS = frozenset({"TIGER-Set", "DMSG-H", "DDBC-H"})
 
 
 def resolve_slates_path(
-    slate_dir: Path, pool_tag: str, seed: int, slates_tag: str | None = None,
+    slate_dir: Path, pool_tag: str, seed: int, slates_tag: str | None = None, *,
+    require_unambiguous: bool = False,
 ) -> tuple[str, Path]:
-    """Resolve a stored-slate run, preferring Phase 3 L4, then Phase 2, then Phase 1."""
+    """Resolve a stored-slate run; verification requires an unambiguous input."""
     suffix = f"_{pool_tag}_seed{seed}.parquet"
+    prefix = f"slates_{pool_tag}_seed{seed}_"
+    if require_unambiguous:
+        if slates_tag is not None:
+            canonical = slate_dir / f"slates_{slates_tag}{suffix}"
+            alternate = slate_dir / f"{prefix}{slates_tag}.parquet"
+            if not canonical.is_file() and alternate.is_file():
+                return slates_tag, alternate
+        elif slate_dir.is_dir():
+            matches = []
+            for path in sorted(slate_dir.iterdir()):
+                name = path.name
+                if not path.is_file():
+                    continue
+                if name.startswith(prefix) and name.endswith(".parquet") and len(name) > len(prefix) + 8:
+                    matches.append((name[len(prefix):-8], path))
+                elif name.startswith("slates_") and name.endswith(suffix) and len(name) > 7 + len(suffix):
+                    matches.append((name[7:-len(suffix)], path))
+            if len(matches) > 1:
+                raise ValueError("Ambiguous stored slates; specify --slates-tag: "
+                                 + ", ".join(path.name for _, path in matches))
+            if matches:
+                return matches[0]
     if slates_tag is None:
         slates_tag = next((tag for tag in ("phase3_l4", "phase2")
                            if (slate_dir / f"slates_{tag}{suffix}").is_file()), "phase1")
@@ -158,6 +185,8 @@ def verify_study1_run(
     """Verify Study 1 (RQ1) outputs against hard contract checks + empirical sanity flags.
 
     Hard failures (raise ValueError):
+      - Missing, unreadable, empty or ambiguous stored slates
+      - Stored-slate method sets disagree with Appendix C.1, including on the test split when present
       - Missing diagnostics, calibration report, summary JSON, or main Table 5 CSVs
       - Any method failing Appendix C.1 diagnostics (Recall-HR identity, pool/O leakage, duplicates, prefix)
       - Non-finite metrics in required Table 5 columns or summary JSON
@@ -171,7 +200,7 @@ def verify_study1_run(
     proc_summary_path = project_root / "data" / "processed" / dataset / "summary.json"
     diag_path = project_root / "outputs" / "metrics" / f"diagnostics_{dataset}_{pool_tag}_seed{seed}.json"
     slate_dir = project_root / "outputs" / "slates" / dataset
-    resolved_tag, slate_path = resolve_slates_path(slate_dir, pool_tag, seed, slates_tag)
+    resolved_tag, slate_path = resolve_slates_path(slate_dir, pool_tag, seed, slates_tag, require_unambiguous=True)
     cal_path = slate_dir / f"calibration_report_{pool_tag}_seed{seed}.json"
     table_dir = project_root / "outputs" / "tables" / dataset
     fig_dir = project_root / "outputs" / "figures" / dataset
@@ -182,9 +211,32 @@ def verify_study1_run(
 
     errors: list[str] = []
     warnings: list[str] = []
+    slate_methods: set[str] = set()
+    test_methods: set[str] | None = None
 
-    if slates_tag is not None and not slate_path.is_file():
-        errors.append(f"Missing stored slates for requested tag {slates_tag}: {slate_path}")
+    if not slate_path.is_file():
+        requested = "" if slates_tag is None else f" for requested tag {slates_tag}"
+        errors.append(f"Missing stored slates{requested}: {slate_path}")
+    else:
+        try:
+            with pq.ParquetFile(slate_path) as slate:
+                names = slate.schema_arrow.names
+                if "method" not in names:
+                    raise ValueError("missing method column")
+                columns = ["method"]
+                if "split" in names:
+                    columns.append("split")
+                    test_methods = set()
+                for batch in slate.iter_batches(columns=columns):
+                    methods = batch.column(0)
+                    slate_methods.update(pc.unique(methods).to_pylist())
+                    if test_methods is not None:
+                        test = pc.filter(methods, pc.equal(batch.column(1), "test"))
+                        test_methods.update(pc.unique(test).to_pylist())
+            if not slate_methods:
+                errors.append(f"Empty stored slates: {slate_path}")
+        except (OSError, ValueError, ArrowException) as exc:
+            errors.append(f"Unreadable stored slates: {slate_path}: {exc}")
     for label, path in (
         ("processed summary", proc_summary_path),
         ("Appendix C.1 diagnostics", diag_path),
@@ -202,6 +254,13 @@ def verify_study1_run(
     study_summary = json.loads(study_summary_path.read_text(encoding="utf-8"))
 
     # 1. Appendix C.1 diagnostics gate
+    if slate_methods != set(diag):
+        errors.append(f"Stored slates and Appendix C.1 diagnostics report different method sets: {slate_path}")
+    if test_methods is not None:
+        if not test_methods:
+            errors.append(f"Stored slates have no test split: {slate_path}")
+        elif test_methods != set(diag):
+            errors.append(f"Stored slate test split does not cover all diagnostic methods: {slate_path}")
     failed_methods = [m for m, rep in diag.items() if not rep.get("passed", False)]
     if not diag:
         errors.append("Diagnostics report is empty")
@@ -296,12 +355,14 @@ def verify_study1_run(
 
     # 4. Optional evidence may be absent, but a present artifact must be finite.
     optional_artifacts: dict[str, str] = {}
-    for label, filename in (
+    optional_checks = [
         ("Study 2", f"study2_summary_{dataset}.json"),
         ("Study 3 Panel B summary", f"study3_panel_b_{dataset}.json"),
         ("Study 3 Panel B (Table 9)", f"table9_panel_b_{dataset}.csv"),
-        ("Section 8", "economic_value_summary_complete_journey.json"),
-    ):
+    ]
+    if dataset == "complete_journey":
+        optional_checks.append(("Section 8", "economic_value_summary_complete_journey.json"))
+    for label, filename in optional_checks:
         path = table_dir / filename
         if not path.is_file():
             continue
@@ -358,9 +419,7 @@ def verify_study1_run(
 
     out_path = project_root / "outputs" / "metrics" / f"run_verification_{dataset}_{pool_tag}_seed{seed}.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_path.with_name("." + out_path.name + ".tmp")
-    tmp.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(out_path)
+    atomic_write_json(out_path, report)
 
     if errors:
         raise ValueError(f"[{dataset}] Run verification FAILED: " + "; ".join(errors))
@@ -416,7 +475,7 @@ def main() -> None:
     p_run.add_argument("--dataset", required=True, choices=SUPPORTED_DATASETS)
     p_run.add_argument("--pool-tag", default="main_N200")
     p_run.add_argument("--seed", type=int, default=13)
-    p_run.add_argument("--slates-tag", help="Default preference: phase3_l4, phase2, then phase1.")
+    p_run.add_argument("--slates-tag", help="Required when multiple stored slate files match this pool and seed.")
     p_run.add_argument("--strict-sanity", action="store_true", help="Treat empirical sanity warnings as hard errors")
 
     args = parser.parse_args()

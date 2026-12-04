@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from slate_basket.analysis import guidebook_h1h2 as g
 from slate_basket.analysis import stage_a_diagnostics as a
+from slate_basket.io import atomic_write_csv, atomic_write_json
 
 SLATE_COLS = [*g.KEYS, "method", "k", "slate", "dataset", "seed", "pool_id"]
 SCORE_COLS = [
@@ -287,7 +288,7 @@ class DatasetRun:
         )
 
 
-def publish(stage, out, receipt, updated, *, root):
+def publish(stage, out, receipt, updated, *, root, allow_partial_overwrite=False):
     # Serialize the short merge/publish step so disjoint subset jobs cannot lose each other's receipts.
     lock_path = root / "outputs/logs/stage-a1-publish.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -321,7 +322,9 @@ def publish(stage, out, receipt, updated, *, root):
         receipt["status"] = ("complete_with_missing_inputs" if any(
             detail["status"] == "complete_with_missing_inputs" for detail in details.values()
         ) else "ok")
-        g.write_artifact(stage / RECEIPT, receipt)
+        if receipt["status"] == "complete_with_missing_inputs" and existing.exists() and not allow_partial_overwrite:
+            raise FileExistsError(f"Refusing to replace {existing} with a partial receipt; pass --allow-partial-overwrite")
+        atomic_write_json(stage / RECEIPT, receipt, allow_nan=False)
         for artifact in sorted(stage.glob("*.csv")):
             artifact.replace(out / artifact.name)
         for dataset in updated:
@@ -334,6 +337,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--datasets", default=",".join(g.DATASETS), help="Comma-separated frozen dataset names")
     parser.add_argument("--root", type=Path, default=ROOT, help="Root of the frozen repository layout")
+    parser.add_argument("--allow-partial-overwrite", action="store_true",
+                        help="Allow incomplete probe inputs to replace the published Stage A1 receipt")
     parser.add_argument("--fixture-cohort-counts", type=json.loads, metavar="JSON",
                         help="Override frozen counts for synthetic fixtures at a separate --root only")
     args = parser.parse_args(argv)
@@ -398,12 +403,13 @@ def main(argv=None):
             tables, detail = DatasetRun(root, dataset, counts).run()
             detail["artifacts"] = [f"{name}_{dataset}.csv" for name in tables]
             for name, table in tables.items():
-                g.write_artifact(stage / f"{name}_{dataset}.csv", table.assign(dataset=dataset))
+                atomic_write_csv(stage / f"{name}_{dataset}.csv", table.assign(dataset=dataset))
             detail["status"] = ("complete_with_missing_inputs" if any(
                 row["status"] == "missing_input" for row in detail["probe_inputs"]
             ) else "ok")
-            g.write_artifact(stage / f"stage_a1_receipt_{dataset}.json", dict(receipt, dataset=dataset, **detail))
-        publish(stage, out, receipt, datasets, root=root)
+            atomic_write_json(stage / f"stage_a1_receipt_{dataset}.json", dict(receipt, dataset=dataset, **detail),
+                              allow_nan=False)
+        publish(stage, out, receipt, datasets, root=root, allow_partial_overwrite=args.allow_partial_overwrite)
     print(f"Stage A1: {receipt['status']}; {out / RECEIPT}", flush=True)
 
 

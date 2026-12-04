@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from operator import index
 from pathlib import Path
 
@@ -15,6 +15,21 @@ import pandas as pd
 SID = tuple[int, int, int, int]
 _CODE_COLUMNS = ("c0", "c1", "c2", "c3")
 _SID_PATTERN = re.compile(r"<s0_([0-9]+)><s1_([0-9]+)><s2_([0-9]+)><s3_([0-9]+)>")
+_CANONICAL_TEXT_COLUMNS = ("product_name", "category_name", "department_name", "aisle_name", "description")
+
+
+def _item_texts(items_df: pd.DataFrame, text_columns: Sequence[str] | None = None) -> list[str]:
+    columns = ([col for col in _CANONICAL_TEXT_COLUMNS if col in items_df]
+               if text_columns is None else list(text_columns))
+    missing = [col for col in columns if col not in items_df]
+    if missing:
+        raise ValueError(f"Missing requested item text columns: {missing}")
+    if not columns:
+        raise ValueError("items dataframe has no text columns")
+    return [
+        " | ".join(str(part).strip() for part in row if pd.notna(part) and str(part).strip())
+        for row in items_df[columns].itertuples(index=False, name=None)
+    ]
 
 
 def encode_item_texts(
@@ -22,6 +37,7 @@ def encode_item_texts(
     model_path: str | Path,
     batch_size: int = 256,
     device: str | None = None,
+    text_columns: Sequence[str] | None = None,
 ) -> np.ndarray:
     """Return row-aligned, unit-normalized BGE CLS embeddings from local weights."""
     import torch
@@ -30,19 +46,7 @@ def encode_item_texts(
 
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
-    preferred = ("product_name", "category_name", "department_name", "aisle_name", "description")
-    columns = [col for col in preferred if col in items_df]
-    columns.extend(
-        col for col in items_df if col not in columns
-        and not str(col).lower().endswith(("_id", "_idx"))
-        and pd.api.types.is_string_dtype(items_df[col])
-    )
-    if not columns:
-        raise ValueError("items dataframe has no text columns")
-    texts = [
-        " | ".join(str(part).strip() for part in row if pd.notna(part) and str(part).strip())
-        for row in items_df[columns].itertuples(index=False, name=None)
-    ]
+    texts = _item_texts(items_df, text_columns)
     target = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     if target.type == "cuda" and not torch.cuda.is_available():
         target = torch.device("cpu")

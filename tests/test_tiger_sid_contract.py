@@ -16,6 +16,7 @@ from slate_basket.models.l4_generative.tiger_set import (
     _SampledHistoryCandidates,
 )
 from slate_basket.models.l5_llm.semantic_ids import (
+    _item_texts,
     encode_item_texts,
     fit_residual_semantic_ids,
     format_sid,
@@ -29,6 +30,15 @@ from slate_basket.models.l5_llm.trie_decoder import (
     PoolTrieLogitsProcessor,
     build_token_trie_from_ids,
 )
+
+
+def test_item_text_whitelist_ignores_amazon_spec_sentinels():
+    original = pd.DataFrame({"product_name": ["Tripod", "Lens"], "description": ["Light", None]})
+    enriched = original.assign(details=["LEAK_A", "LEAK_B"], spec_mount=["EF", "E"], parent_asin=["x", "y"])
+    assert _item_texts(original) == _item_texts(enriched) == ["Tripod | Light", "Lens"]
+    assert _item_texts(enriched, ["spec_mount"]) == ["EF", "E"]
+    with pytest.raises(ValueError, match="Missing requested item text columns.*unknown"):
+        _item_texts(enriched, ["unknown"])
 
 
 def test_residual_ids_unique_reproducible_and_persisted(tmp_path):

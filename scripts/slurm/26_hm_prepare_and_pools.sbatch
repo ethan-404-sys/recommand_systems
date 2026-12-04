@@ -3,13 +3,14 @@
 #SBATCH --partition=gre
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
-#SBATCH --mem=64G
+#SBATCH --mem=24G
 #SBATCH --time=08:00:00
 #SBATCH --exclude=gpu04,gpu06,gpu10,gpu14,gpu15,gpu19,gpu25,gpu43,gpu48
 #SBATCH --output=outputs/logs/recsys-hm-prepare-pools-%j.out
 #SBATCH --error=outputs/logs/recsys-hm-prepare-pools-%j.err
 
 set -euo pipefail
+# The host-heavy preprocessing uses the literal SLURM_EXCLUDE_CPU list.
 : "${SLURM_JOB_ID:?Run through Slurm, never on the login node}"
 cd -- "${SLURM_SUBMIT_DIR:?Submit from the repository root}"
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"

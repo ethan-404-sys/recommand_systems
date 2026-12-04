@@ -20,6 +20,7 @@ from slate_basket.data.statistics import (
     build_user_item_history,
     save_training_statistics,
 )
+from slate_basket.io import atomic_output_path, atomic_write_json, atomic_write_parquet
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -198,20 +199,21 @@ def prepare_one_dataset(
     save_training_statistics(stats, out_dir)
 
     # Save standardized Parquet tables
-    ds.items.to_parquet(out_dir / "items.parquet", index=False)
-    orders_split.to_parquet(out_dir / "orders.parquet", index=False)
-    users_df.to_parquet(out_dir / "users.parquet", index=False)
-    masks_df.to_parquet(out_dir / "masks.parquet", index=False)
+    atomic_write_parquet(out_dir / "items.parquet", ds.items)
+    atomic_write_parquet(out_dir / "orders.parquet", orders_split)
+    atomic_write_parquet(out_dir / "users.parquet", users_df)
+    atomic_write_parquet(out_dir / "masks.parquet", masks_df)
     if dataset_name == "hm_fashion":
-        hm_categories.to_parquet(out_dir / "category_names.parquet", index=False)
+        atomic_write_parquet(out_dir / "category_names.parquet", hm_categories)
         for mask_id in ("half_basket_main", "leave_one", f"leave_multi_m{multi_m}"):
-            masks_df.loc[masks_df["mask_id"].eq(mask_id)].to_parquet(out_dir / f"masks_{mask_id}.parquet", index=False)
-        np.save(out_dir / "item_embeddings.npy", hm_embeddings)
+            atomic_write_parquet(out_dir / f"masks_{mask_id}.parquet", masks_df.loc[masks_df["mask_id"].eq(mask_id)])
+        with atomic_output_path(out_dir / "item_embeddings.npy") as staged:
+            np.save(staged, hm_embeddings)
 
     # Descriptive summary for Section 5.1
     test_hist = build_user_item_history(orders_split, include_val=True)
     summary = summarize_dataset(dataset_name, ds.items, orders_split, users_df, masks_df, test_hist)
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    atomic_write_json(out_dir / "summary.json", summary, trailing_newline=False)
 
     print(json.dumps(summary, indent=2), flush=True)
     return summary

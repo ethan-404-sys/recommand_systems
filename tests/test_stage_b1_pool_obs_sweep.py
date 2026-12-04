@@ -50,6 +50,41 @@ def test_decoupled_training_cli(sweep):
             sweep.parse_args([flag, value])
 
 
+def test_tiger_tuning_data_keeps_mask_order_and_matches_integer_and_string_ids(sweep):
+    train = pd.DataFrame({"split": ["train"] * 3, "user_id": np.array([2, 10, 3], dtype="int64"),
+                          "items": [[1], [2, 3], [4]]})
+    masks = pd.DataFrame({"user_id": np.array([10, 3, 2], dtype="int64"), "observed_items": [[5], [6], [7]],
+                          "target_items": [[8], [9], [11]]})
+    tuning = pd.DataFrame({"user_id": np.array([2, 10], dtype="int64")})
+    raw = sweep.tiger_tuning_data(train, masks, tuning)
+    string = sweep.tiger_tuning_data(*(frame.assign(user_id=frame.user_id.astype(str))
+                                       for frame in (train, masks, tuning)))
+    assert raw == string == ([{2: 1, 3: 1}, {1: 1}], [[5], [7]], [[8], [11]])
+
+
+def test_hm_processed_categories_and_bct_free_pool_sweep(sweep, tmp_path, monkeypatch):
+    args = sweep.parse_args(["--dataset", "hm_fashion", "--pool-tag", "nobct_N200"])
+    monkeypatch.setattr(sweep, "ROOT", tmp_path)
+    source = tmp_path / "data/processed/hm_fashion/category_names.parquet"
+    source.parent.mkdir(parents=True)
+    pd.DataFrame({"category_id": [3], "category_name": ["Tops"]}).to_parquet(source, index=False)
+    assert sweep.category_names(args, pd.DataFrame({"category_id": [3]})) == {3: "Tops"}
+    assert sweep.run_name(args) != sweep.run_name(sweep.parse_args(["--dataset", "hm_fashion"]))
+    sample = pd.DataFrame({"split": ["train"], "items": [[0, 1]], "n_items": [2]})
+    stats = build_training_statistics(sample, n_items=501)
+    rows = pd.DataFrame({"split": ["test"], "user_id": [7], "observed_items": [[0]]})
+    retriever = sweep.Retriever(None, stats, {"test": {7: {1: 1}}}, 1)
+    scored = {}
+    for panel in sweep.pool_panels(args, rows, rows, retriever):
+        assert not {sweep.BCT, sweep.CG}.intersection(panel.methods)
+        pool = panel.test["candidate_pool"].iloc[0]
+        assert len(pool) == len(set(pool)) == panel.n and 0 not in pool
+        scored[panel.name] = pd.DataFrame([dict(user_id=7, order_id=1, method=m, **dict.fromkeys(sweep.METRICS, 0.5))
+                                           for m in panel.methods])
+    contrasts = sweep.contrasts(scored, n_resamples=10)
+    assert set(contrasts.design) == {"fresh_size", "prefix_size", "fresh_vs_prefix"}
+
+
 def test_nested_masks_and_fixed_observed():
     basket = [9, 5, 6, 3, 2]
     orders = pd.DataFrame([

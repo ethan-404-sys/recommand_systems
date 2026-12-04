@@ -278,19 +278,87 @@ def test_tournament_covers_every_candidate_in_actual_head(chunk_size, max_fitted
     assert len(set(result.slate)) == 10 and set(result.slate) <= set(pool)
 
 
-def test_fit_route_does_not_index_past_small_selection_cohort(tmp_path):
-    runner = runpy.run_path(str(RUNNER))
+@pytest.fixture
+def runner():
+    return runpy.run_path(str(RUNNER))
+
+
+def test_fit_route_does_not_index_past_small_tuning_cohort(tmp_path, runner):
     args = runner["parse_args"](["--synthetic", "--output-root", str(tmp_path), "--rerank-orders", "2"])
     svc = runner["FixtureServices"](args)
-    selection = runner["fixture_cohorts"](args)["selection"].iloc[:2]
+    tuning = runner["fixture_cohorts"](args)["tuning"].iloc[:2]
     keys = runner["KEYS"]
-    controls = pd.concat([selection[keys].assign(method=method, slate=[slate] * 2) for method, slate in [
+    controls = pd.concat([tuning[keys].assign(method=method, slate=[slate] * 2) for method, slate in [
         (runner["CHEAP"], list(range(25, 35))),
         (runner["EXACT_CG"], list(range(1, 11))),
     ]])
-    fit = runner["fit_route"](selection, svc.routing_features, controls, svc.cats, 1.0 - 1e-15)
-    assert fit["fit_role"] == "selection" and fit["n_orders"] == 2
-    assert fit["n_routed"] == 1 and fit["selection_gain"] > 0
+    fit = runner["fit_route"](tuning, svc.routing_features, controls, svc.cats, 1.0 - 1e-15)
+    assert fit["fit_role"] == "tuning" and fit["n_orders"] == 2
+    assert fit["n_routed"] == 1 and fit["tuning_gain"] > 0
+    with pytest.raises(ValueError, match="val/tuning"):
+        runner["fit_route"](tuning.assign(val_role="selection"), svc.routing_features, controls, svc.cats, 0.5)
+
+
+def test_routing_fit_is_invariant_to_selection_targets(tmp_path, runner):
+    args = runner["parse_args"](["--synthetic", "--output-root", str(tmp_path), "--tasks", "shortlist_routing",
+                                 "--routing-budget", "0.5", "--rerank-orders", "2", "--no-anchor-cache"])
+    svc = runner["FixtureServices"](args)
+    tables = runner["fixture_cohorts"](args)
+
+    def fit(cohorts):
+        cache = runner["AnchorCache"](args, svc, None)
+        _, evidence = runner["bench_sid"](args, "shortlist_routing", svc, cohorts, cache, tmp_path / "tuning.parquet")
+        return evidence["routing"]
+
+    relabeled_selection = tables["selection"].assign(target_items=[[59, 60]] * len(tables["selection"]))
+    expected = fit(tables)
+    assert expected["fit_role"] == "tuning"
+    assert fit({**tables, "selection": relabeled_selection}) == expected
+
+
+def test_request_preserves_typed_keys_for_hm_and_legacy(runner):
+    for user, order in [(np.int64(123), np.int64(456)), ("123", "456")]:
+        row = SimpleNamespace(split="test", user_id=user, order_id=order, observed_items=[0], candidate_pool=[1, 2])
+        request = runner["request"](row)
+        assert (request.user_id, request.order_id) == (user, order)
+        assert type(request.user_id) is (int if isinstance(user, np.integer) else str)
+
+
+def test_hm_beam_joins_nobct_pool_and_keeps_integer_history_keys(tmp_path, monkeypatch, runner):
+    live = runner["LiveServices"]
+    monkeypatch.setitem(live.__init__.__globals__, "ROOT", tmp_path)
+    monkeypatch.setitem(live.__init__.__globals__, "load_training_statistics",
+                        lambda _: SimpleNamespace(item_order_counts=np.ones(205)))
+    flags = ["--dataset", "hm_fashion", "--pool-tag", "nobct_N200", "--warmup-orders", "1"]
+    args = runner["parse_args"]([*flags, "--tasks", "beam"])
+    proc = tmp_path / "data/processed/hm_fashion"
+    proc.mkdir(parents=True)
+    masks = pd.DataFrame([dict(split=split, mask_id=runner["MASK"], user_id=i, order_id=100 + i,
+                               observed_items=[0], target_items=[1]) for i, split in
+                          enumerate(["test", "test", "test", "val", "val"])])
+    masks.to_parquet(proc / "masks.parquet", index=False)
+    masks[["user_id"]].assign(val_role=["selection", "tuning", "calibration", "calibration", "tuning"]).to_parquet(
+        proc / "users.parquet", index=False,
+    )
+    masks[["user_id"]].assign(split="train", order_seq=1, items=[[3]] * len(masks)).to_parquet(
+        proc / "orders.parquet", index=False,
+    )
+    pd.DataFrame(dict(item_idx=range(205), category_id=0, coarse_category_id=0)).to_parquet(
+        proc / "items.parquet", index=False,
+    )
+    pool = tmp_path / "data/pools/hm_fashion/pools_nobct_N200.parquet"
+    pool.parent.mkdir(parents=True)
+    masks[runner["KEYS"]].assign(pool_id=args.pool_tag, candidate_pool=[list(range(1, 201))] * len(masks)).to_parquet(
+        pool, index=False,
+    )
+    tables, _, loaded = runner["frozen_cohorts"](args)
+    assert loaded == pool and set(tables) == {"test", "warmup", "calibration"}
+    svc = live(args, tables, proc, ("CPU fixture", None))
+    assert svc.bct is None
+    row = next(tables["test"].itertuples(index=False))
+    assert svc.history(runner["request"](row)) == {3: 1}
+    with pytest.raises(FileNotFoundError, match="shortlist_routing.*bct_seed13.pt"):
+        live(runner["parse_args"]([*flags, "--tasks", "shortlist_routing"]), tables, proc, ("CPU fixture", None))
 
 
 def test_anchor_cache_hardware_namespace_and_opt_out(tmp_path, monkeypatch):
@@ -350,6 +418,23 @@ def test_frozen_pilot_manifests_keep_pairing_and_separate_warmup(tmp_path):
     assert set(warmup["order_id"]).isdisjoint(set(expected) | set(full.iloc[:2000]["order_id"]))
 
 
+def test_legacy_selection_routing_cannot_be_carried_into_new_receipt(tmp_path, runner):
+    flags = ["--synthetic", "--output-root", str(tmp_path)]
+    legacy = {"tasks": {"shortlist_routing": {"status": "ok", "routing": {"fit_role": "selection"}}}}
+    receipt = tmp_path / "legacy.json"
+    receipt.write_text(json.dumps(legacy))
+    check = runner["check_task_overwrite"]
+    for task, extra in [("beam", []), ("beam", ["--overwrite-task"]), ("shortlist_routing", [])]:
+        args = runner["parse_args"]([*flags, "--tasks", task, *extra])
+        with pytest.raises(ValueError, match="Legacy shortlist_routing.*--overwrite-task"):
+            check(args, receipt, task)
+    args = runner["parse_args"]([*flags, "--tasks", "shortlist_routing", "--overwrite-task"])
+    assert check(args, receipt, "shortlist_routing") == legacy
+    with pytest.raises(ValueError, match="without a tuning fit"):
+        runner["publish_task"](args, "shortlist_routing", None, None, None, {"routing": {"fit_role": "selection"}}, {})
+    assert json.loads(receipt.read_text()) == legacy
+
+
 def test_synthetic_cli_partial_tasks_atomic_receipt_and_no_nonfinite(tmp_path):
     base = [sys.executable, "-B", str(RUNNER), "--synthetic", "--output-root", str(tmp_path),
             "--orders", "4", "--rerank-orders", "4", "--warmup-orders", "2"]
@@ -362,7 +447,13 @@ def test_synthetic_cli_partial_tasks_atomic_receipt_and_no_nonfinite(tmp_path):
         assert job.returncode == 0, job.stdout + job.stderr
         return json.loads(receipt_path.read_text())
 
-    run("beam")
+    old = run("beam")
+    old["study"]["selection_order_cap"] = old["study"].pop("tuning_order_cap")
+    receipt_path.write_text(json.dumps(old))
+    before = receipt_path.read_bytes()
+    refused = subprocess.run([*base, "--tasks", "beam"], cwd=ROOT, env=env, capture_output=True, text=True, timeout=90)
+    assert refused.returncode != 0 and "--overwrite-task" in refused.stderr
+    assert receipt_path.read_bytes() == before
     first = run("speculative", "--speculative-orders", "2")
     assert set(first["tasks"]) == {"beam", "speculative"}
     final = run("shortlist_routing,position_debias")
@@ -383,8 +474,9 @@ def test_synthetic_cli_partial_tasks_atomic_receipt_and_no_nonfinite(tmp_path):
                 rows = pd.read_parquet(path)
                 assert rows["slate"].str.len().eq(10).all()
                 assert rows["split"].eq("test" if name == "slates" else "val").all()
-                if name == "selection_slates":
-                    assert rows["val_role"].eq("selection").all()
+                if name == "tuning_slates":
+                    assert path.stem.endswith("_tuning")
+                    assert rows["val_role"].eq("tuning").all()
             else:
                 rows = pd.read_csv(path)
                 assert not rows.isna().any().any()
@@ -399,9 +491,9 @@ def test_synthetic_cli_partial_tasks_atomic_receipt_and_no_nonfinite(tmp_path):
                         ))
                         np.testing.assert_allclose(ranked["p_holm"], expected)
         if task == "shortlist_routing":
-            assert result["routing"]["fit_role"] == "selection"
+            assert result["routing"]["fit_role"] == "tuning"
             assert len(result["calibration"]) == 5
-            assert all(v["passed"] for v in result["selection_appendix_c1"].values())
+            assert all(v["passed"] for v in result["tuning_appendix_c1"].values())
         assert all(v["fit_role"] == "calibration" for v in result.get("calibration", {}).values())
     speculative = final["tasks"]["speculative"]
     assert speculative["speculative_t0_exact_parity_passed"] is True
@@ -442,6 +534,9 @@ def test_synthetic_cli_partial_tasks_atomic_receipt_and_no_nonfinite(tmp_path):
     assert set(rerank_ci["reference"]) == {
         "Pool-prefix@10", "LLM-Rerank 1.5B (orig)", "LLM-Rerank 7B (orig)",
     }
+    overwritten = run("beam", "--overwrite-task")
+    assert overwritten["tasks"]["beam"]["files"] != final["tasks"]["beam"]["files"]
+    assert overwritten["tasks"]["speculative"] == final["tasks"]["speculative"]
 
 
 def test_t0_parity_mismatch_writes_failed_receipt_and_raises(tmp_path, monkeypatch):

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
+from fcntl import LOCK_EX, flock
 import json
+import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -16,6 +18,7 @@ from scipy import sparse
 
 from slate_basket.data.datasets import SUPPORTED_DATASETS
 from slate_basket.data.statistics import build_user_item_history, load_training_statistics
+from slate_basket.io import atomic_output_path
 from slate_basket.models.l1_independent.bct import BCTRecommender
 from slate_basket.retrieval.ceilings import compute_pool_ceilings
 from slate_basket.retrieval.pool_builder import build_candidate_pool_for_order
@@ -151,11 +154,39 @@ def _verify_hm_staged_pool_keys(path: Path, expected: pd.MultiIndex) -> None:
         raise ValueError(f"H&M staged pool is missing {len(seen) - seen.sum():,} selected mask keys")
 
 
+def _check_pool_targets(paths, overwrite):
+    if not overwrite and (existing := [str(path) for path in paths if os.path.lexists(path)]):
+        raise FileExistsError(f"Refusing to overwrite frozen pool artifacts: {', '.join(existing)}; pass --overwrite")
+
+
+@contextmanager
+def _stage_pool_pair(pool, ceilings, *, overwrite):
+    pool.parent.mkdir(parents=True, exist_ok=True)
+    lock_dir = pool.parent.parent / ".runtime"
+    lock_dir.mkdir(exist_ok=True)
+    with (lock_dir / f"{pool.parent.name}_{pool.stem}.lock").open("a") as lock:
+        flock(lock, LOCK_EX)
+        _check_pool_targets((pool, ceilings), overwrite)
+        # Both artifacts must be written successfully before publishing either.
+        with (atomic_output_path(ceilings, exclusive=not overwrite) as staged_json,
+              atomic_output_path(pool, exclusive=not overwrite) as staged_pool):
+            yield staged_pool, staged_json
+
+
 def _write_hm_candidate_pools(
     proc_dir: Path, pool_dir: Path, args: argparse.Namespace, eval_users: pd.Index, expected: pd.MultiIndex,
 ) -> None:
     """Stream H&M mask batches into a frozen no-BCT pool and aggregate test ceilings."""
     pool_size = args.pool_size
+    tag = f"nobct_N{pool_size}"
+    mask_ids = set(args.masks)
+    if args.max_users is not None:
+        tag += f"_subset{args.max_users}"
+    elif mask_ids != set(_DEFAULT_MASKS):
+        tag += "_subset"
+    out_path = pool_dir / f"pools_{tag}.parquet"
+    summary_path = pool_dir / f"ceilings_{tag}.json"
+    _check_pool_targets((out_path, summary_path), args.overwrite)
     if pool_size < 1:
         raise ValueError("H&M --pool-size must be positive")
     stats = load_training_statistics(proc_dir)
@@ -170,24 +201,12 @@ def _write_hm_candidate_pools(
     test_hist = build_user_item_history(orders, include_val=True)
     del orders
 
-    # H&M onboarding has no BCT checkpoint. Its mode is explicit and never
-    # changes in response to a checkpoint appearing on disk.
-    tag = f"nobct_N{pool_size}"
-    mask_ids = set(args.masks)
-    if args.max_users is not None:
-        tag += f"_subset{args.max_users}"
-    elif mask_ids != set(_DEFAULT_MASKS):
-        tag += "_subset"
-    out_path = pool_dir / f"pools_{tag}.parquet"
-    summary_path = pool_dir / f"ceilings_{tag}.json"
     print(f"=== Building H&M [{tag}] for {len(eval_users):,} users (streaming, no BCT) ===", flush=True)
     n_rows = 0
     test_counts: dict[str, int] = {}
     test_sums: dict[str, np.ndarray] = {}
     mask_columns = [*_HM_POOL_KEYS, "observed_items", "target_items"]
-    pool_dir.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=f".{tag}-", dir=pool_dir) as tmp:
-        tmp_pool = Path(tmp) / out_path.name
+    with _stage_pool_pair(out_path, summary_path, overwrite=args.overwrite) as (tmp_pool, tmp_summary):
         with pq.ParquetFile(proc_dir / "masks.parquet") as masks, pq.ParquetWriter(tmp_pool, _HM_POOL_SCHEMA) as writer:
             for batch in masks.iter_batches(batch_size=_HM_POOL_BATCH_SIZE, columns=mask_columns):
                 frame = batch.to_pandas()
@@ -225,10 +244,7 @@ def _write_hm_candidate_pools(
         for mask_id, count in sorted(test_counts.items()):
             means = (test_sums[mask_id] / count).tolist()
             summary[mask_id] = {"n_orders": count, **dict(zip(_HM_CEILING_FIELDS.values(), means))}
-        tmp_summary = Path(tmp) / summary_path.name
         tmp_summary.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        tmp_pool.replace(out_path)
-        tmp_summary.replace(summary_path)
     print(f"Saved {n_rows:,} pools -> {out_path}")
     print(json.dumps(summary, indent=2), flush=True)
 
@@ -244,6 +260,7 @@ def main() -> None:
     parser.add_argument("--retriever-bct-seed", type=int, default=13, help="Frozen BCT checkpoint seed for retrieval")
     parser.add_argument("--seed", type=int, help="Deprecated pipeline training seed; does not select the retriever")
     parser.add_argument("--no-bct", action="store_true", help="Exclude BCT from legacy datasets; H&M never uses BCT")
+    parser.add_argument("--overwrite", action="store_true", help="Explicitly replace existing frozen pool and ceilings")
     parser.add_argument("--workers", type=int, default=8, help="Thread workers for legacy datasets (H&M streams)")
     parser.add_argument(
         "--masks",
@@ -275,7 +292,10 @@ def main() -> None:
         _write_hm_candidate_pools(proc_dir, pool_dir, args, eval_users, expected)
         return
 
-    pool_dir.mkdir(parents=True, exist_ok=True)
+    pool_tag = f"nobct_N{args.pool_size}" if args.no_bct else f"main_N{args.pool_size}"
+    out_path = pool_dir / f"pools_{pool_tag}.parquet"
+    summary_path = pool_dir / f"ceilings_{pool_tag}.json"
+    _check_pool_targets((out_path, summary_path), args.overwrite)
     items_df = pd.read_parquet(proc_dir / "items.parquet")
     orders_df = pd.read_parquet(proc_dir / "orders.parquet")
     users_df = pd.read_parquet(proc_dir / "users.parquet")
@@ -295,7 +315,6 @@ def main() -> None:
     test_hist = build_user_item_history(orders_df, include_val=True)
 
     bct: BCTRecommender | None = None
-    pool_tag = f"nobct_N{args.pool_size}" if args.no_bct else f"main_N{args.pool_size}"
     if not args.no_bct:
         if args.seed is not None and args.seed != args.retriever_bct_seed:
             print(f"Legacy --seed={args.seed} does not affect retrieval; using BCT seed {args.retriever_bct_seed}.", flush=True)
@@ -377,8 +396,6 @@ def main() -> None:
                 records.extend(part)
 
     pools_df = pd.DataFrame.from_records(records)
-    out_path = pool_dir / f"pools_{pool_tag}.parquet"
-    pools_df.to_parquet(out_path, index=False)
 
     # Print ceiling summary on test split
     summary = {"retriever_bct_seed": args.retriever_bct_seed if bct is not None else None}
@@ -392,7 +409,9 @@ def main() -> None:
             "attainable_covered_categories_k10": float(grp["attainable_covered_categories"].mean()),
             "attainable_catcov_k10": float(grp["attainable_catcov"].mean()),
         }
-    (pool_dir / f"ceilings_{pool_tag}.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    with _stage_pool_pair(out_path, summary_path, overwrite=args.overwrite) as (tmp_pool, tmp_summary):
+        pools_df.to_parquet(tmp_pool, index=False)
+        tmp_summary.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"Saved pools -> {out_path}")
     print(json.dumps(summary, indent=2), flush=True)
 

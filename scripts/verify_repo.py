@@ -17,7 +17,7 @@ REPO = Path(__file__).resolve().parents[1]
 
 FORBIDDEN_TRACKED_EXTS = frozenset({
     ".parquet", ".npz", ".npy", ".pt", ".pth", ".ckpt", ".safetensors",
-    ".pkl", ".zip", ".gz", ".tar", ".out", ".err", ".log", ".key",
+    ".pkl", ".zip", ".gz", ".tar", ".out", ".err", ".log", ".key", ".pyc",
 })
 FORBIDDEN_TRACKED_PREFIXES = (
     "data/raw/",
@@ -47,31 +47,26 @@ REQUIRED_GITIGNORE_GUARDS = (
     "kaggle.json",
 )
 
-CORE_MODULES = (
-    "slate_basket",
-    "slate_basket.verify",
-    "slate_basket.data.datasets",
-    "slate_basket.data.splits",
-    "slate_basket.data.masking",
-    "slate_basket.data.statistics",
-    "slate_basket.retrieval.pool_builder",
-    "slate_basket.retrieval.ceilings",
-    "slate_basket.calibration.isotonic",
-    "slate_basket.models.l0_frequency.pop",
-    "slate_basket.models.l0_frequency.gp_topfreq",
-    "slate_basket.models.l0_frequency.tifu_knn",
-    "slate_basket.models.l1_independent.bct",
-    "slate_basket.models.l1_independent.sasrec",
-    "slate_basket.models.l2_diversity.mmr",
-    "slate_basket.models.l2_diversity.dpp",
-    "slate_basket.models.l3_rerank.coverage_greedy",
-    "slate_basket.models.l3_rerank.pairwise_greedy",
-    "slate_basket.models.l3_rerank.type_then_item",
-    "slate_basket.evaluation.metrics",
-    "slate_basket.evaluation.diagnostics",
-    "slate_basket.evaluation.inference",
-    "slate_basket.analysis.study1_misalignment",
-)
+MAX_INDEX_BLOB_BYTES = 5 * 1024**2
+LARGE_BLOB_ALLOWLIST = frozenset()
+DYNAMIC_IMPORT_LIMIT = 36
+SCRIPT_LINE_BASELINES = {
+    "11_run_l5_sharded_infer.py": 757,
+    "12_run_l5_ablations.py": 1035,
+    "13_run_sec9_robustness.py": 872,
+    "14_audit_controls.py": 799,
+    "17_run_ar_mechanisms.py": 829,
+    "18_run_sid_modality_and_fig10.py": 1119,
+    "19_package_manuscript_assets.py": 712,
+    "21_run_l3xl5_and_cj_cd_probe.py": 876,
+    "23_stage_a_fetch_and_audit_datasets.py": 1610,
+    "24_stage_b_pool_and_obs_sweep.py": 1066,
+    "25_stage_b_rq5_plugins_and_speculative.py": 1206,
+}
+
+
+def package_modules():
+    return sorted(p for p in (REPO / "src/slate_basket").rglob("*.py") if p.name != "__init__.py")
 
 
 def check_single_package() -> list[str]:
@@ -117,26 +112,60 @@ def check_git_hygiene() -> list[str]:
     # The index includes both staged and already tracked paths. Use its mode to
     # reject symlinks even if the working tree differs from the staged file.
     entries = subprocess.check_output(["git", "-C", str(REPO), "ls-files", "--stage", "-z"], text=True)
+    blobs = []
     for entry in filter(None, entries.split("\0")):
         metadata, rel = entry.split("\t", 1)
-        mode = metadata.split()[0]
+        mode, oid, _ = metadata.split()
         p = Path(rel)
         if (rel in {"data/models", ".expctl-receipts"}
                 or rel.startswith(".expctl-receipts/")
                 or (rel.startswith("data/models/") and (rel != "data/models/.gitkeep" or mode != "100644"))):
             errors.append(f"Forbidden model/runtime path tracked or staged: {rel}")
             continue
-        if p.name in ALLOWED_TRACKED_BASENAMES:
+        if rel.startswith(("outputs/tables/stage_b/cache/", "outputs/reports/")) or p.name.lower().endswith(".lock"):
+            errors.append(f"Forbidden cache/report/lock path tracked or staged: {rel}")
             continue
         if p.name in FORBIDDEN_TRACKED_NAMES:
             errors.append(f"Forbidden secret/credential file tracked or staged: {rel}")
             continue
-        if rel.startswith(FORBIDDEN_TRACKED_PREFIXES):
+        if rel.startswith(FORBIDDEN_TRACKED_PREFIXES) and p.name not in ALLOWED_TRACKED_BASENAMES:
             errors.append(f"Forbidden heavy/runtime path tracked or staged: {rel}")
             continue
         if p.suffix.lower() in FORBIDDEN_TRACKED_EXTS:
             errors.append(f"Forbidden binary/artifact extension tracked or staged: {rel}")
+            continue
+        if mode != "160000" and rel not in LARGE_BLOB_ALLOWLIST:
+            blobs.append((oid, rel))
+    if blobs:
+        # Batch equivalent of cat-file -s; inspect staged content, never the working-tree size.
+        sizes = subprocess.check_output(
+            ["git", "-C", str(REPO), "cat-file", "--batch-check=%(objectsize)"],
+            input="".join(oid + "\n" for oid, _ in blobs), text=True,
+        ).splitlines()
+        for (_, rel), size in zip(blobs, sizes, strict=True):
+            if not size.isascii() or not size.isdigit():
+                errors.append(f"Cannot inspect staged blob size: {rel}")
+            elif int(size) > MAX_INDEX_BLOB_BYTES:
+                errors.append(f"Tracked or staged blob exceeds 5 MiB: {rel} ({size} bytes)")
     return errors
+
+
+def count_dynamic_imports(tree):
+    names, runpy_names = {"spec_from_file_location"}, {"runpy"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            runpy_names.update(a.asname or a.name for a in node.names if a.name == "runpy")
+        if isinstance(node, ast.ImportFrom) and node.module in {"importlib.util", "runpy"}:
+            expected = "run_path" if node.module == "runpy" else "spec_from_file_location"
+            names.update(a.asname or a.name for a in node.names if a.name == expected)
+    return sum(
+        (isinstance(f, ast.Name) and f.id in names)
+        or (isinstance(f, ast.Attribute) and (
+            f.attr == "spec_from_file_location"
+            or (f.attr == "run_path" and isinstance(f.value, ast.Name) and f.value.id in runpy_names)
+        ))
+        for f in (node.func for node in ast.walk(tree) if isinstance(node, ast.Call))
+    )
 
 
 def check_paths_and_syntax() -> list[str]:
@@ -147,16 +176,31 @@ def check_paths_and_syntax() -> list[str]:
         for p in (REPO / d).rglob("*.py")
         if "__pycache__" not in p.parts
     ]
+    modules = set(package_modules())
+    dynamic_imports = 0
     for path in sorted(py_files):
         rel = str(path.relative_to(REPO))
         text = path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        if path in modules and sum(bool(line.strip()) and not line.lstrip().startswith("#") for line in lines) <= 3:
+            errors.append(f"Empty/stub package module: {rel}")
+        if path.parent == REPO / "scripts":
+            limit = SCRIPT_LINE_BASELINES.get(path.name, 670) + 30
+            if len(lines) > limit:
+                errors.append(f"Script size ratchet: {rel} has {len(lines)} lines (limit {limit})")
+        if rel.startswith("src/"):
+            for prefix in ("/guisongxia01/", "/guisongxia02/"):
+                if prefix in text:
+                    errors.append(f"Hardcoded cluster path {prefix!r} in {rel}; pass paths via config/CLI")
         try:
-            ast.parse(text, filename=rel)
+            tree = ast.parse(text, filename=rel)
         except SyntaxError as exc:
             errors.append(f"SyntaxError in {rel}:{exc.lineno}: {exc.msg}")
             continue
-        if rel.startswith("src/") and "/guisongxia01/" in text:
-            errors.append(f"Hardcoded cluster path '/guisongxia01/' in {rel}; pass paths via config/CLI")
+        if rel.startswith(("scripts/", "tests/")):
+            dynamic_imports += count_dynamic_imports(tree)
+    if dynamic_imports > DYNAMIC_IMPORT_LIMIT:
+        errors.append(f"Dynamic import ratchet: {dynamic_imports} calls (limit {DYNAMIC_IMPORT_LIMIT}) in scripts/tests")
     return errors
 
 
@@ -166,7 +210,8 @@ def check_imports() -> list[str]:
     if src not in sys.path:
         sys.path.insert(0, src)
     errors: list[str] = []
-    for mod in CORE_MODULES:
+    modules = ["slate_basket", *(".".join(p.relative_to(src).with_suffix("").parts) for p in package_modules())]
+    for mod in modules:
         try:
             importlib.import_module(mod)
         except Exception as exc:

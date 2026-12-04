@@ -6,10 +6,11 @@
 set -euo pipefail
 
 PROJ="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "$PROJ/scripts/slurm/cluster_defaults.env"
 DATASET="" SFT_CHECKPOINT="" RUN_TAG="" SFT_SLATES="" CAP=""
 SEED=13 POOL_TAG=main_N200 MODEL_DIR=data/models/Qwen2.5-1.5B-Instruct
 TRAIN_EXAMPLES=2000 GENERATIONS=4 BETA=0.04 LR=5e-6 EPOCHS=1 INFER_BATCH=16
-MEM="" WALLTIME="" EXCLUDE=gpu04,gpu06,gpu10,gpu14,gpu15,gpu19,gpu43,gpu48
+MEM="" WALLTIME="" EXCLUDE="$SLURM_EXCLUDE_GPU"
 DRY_RUN=0 STANDALONE=0 SKIP_LOCAL_TESTS=0
 
 while [[ $# -gt 0 ]]; do

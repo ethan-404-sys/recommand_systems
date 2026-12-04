@@ -54,6 +54,13 @@ else
 fi
 
 EXP_NAME="recsys-rq1-${SHORT}-s${SEED}"
+SLATES_TAG="${SLATES_TAG:-phase1}"
+if [[ ! "$SLATES_TAG" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    echo 'Error: SLATES_TAG must be a simple path component' >&2
+    exit 2
+fi
+OVERWRITE_FROZEN=0
+if [[ "${ALLOW_OVERWRITE_FROZEN:-0}" == "1" ]]; then OVERWRITE_FROZEN=1; fi
 if [[ -z "$ON_SUCCESS" ]]; then
     ON_SUCCESS="Run verify digest, inspect outputs/tables/${DATASET}/ and outputs/metrics/run_verification_${DATASET}_${POOL_TAG}_seed${SEED}.json, update docs/CURRENT_STATE.md if baseline changed, and report concise <=25-line briefing."
 fi
@@ -87,11 +94,13 @@ export EPOCHS="${EPOCHS}"
 export WORKERS="${WORKERS}"
 export SKIP_QQ=1
 
+export SLATES_TAG="${SLATES_TAG}"
+export ALLOW_OVERWRITE_FROZEN="${OVERWRITE_FROZEN}"
 exec bash "${PROJ}/scripts/slurm/02_rq1_gpu_pipeline.sbatch"
 EOF
 chmod +x "$GEN_SBATCH"
 
-METRICS_CMD="${PROJ}/.venv/bin/python -m slate_basket.verify run --dataset ${DATASET} --pool-tag ${POOL_TAG} --seed ${SEED}"
+METRICS_CMD="PYTHONPATH=src ${PROJ}/.venv/bin/python -m slate_basket.verify run --dataset ${DATASET} --pool-tag ${POOL_TAG} --seed ${SEED} --slates-tag ${SLATES_TAG}"
 
 CMD=(
     "$SYS_PY" "$EXPCTL_BIN" submit

@@ -409,7 +409,7 @@ def test_prepare_and_pool_entrypoints(prepare, raw_data, tmp_path, monkeypatch, 
     original = pd.read_parquet(path)
     masks["target_items"] = [[len(ARTICLE_IDS) - 1]] * len(masks)
     masks.to_parquet(proc / "masks.parquet", index=False)
-    _main(build, monkeypatch, "--dataset", DATASET, "--pool-size", "100", "--no-bct", "--seed", "47")
+    _main(build, monkeypatch, "--dataset", DATASET, "--pool-size", "100", "--no-bct", "--seed", "47", "--overwrite")
     assert "Ignoring legacy --seed=47" in capsys.readouterr().out
     relabeled = pd.read_parquet(path)
     pd.testing.assert_frame_equal(original[KEYS + ["candidate_pool"]], relabeled[KEYS + ["candidate_pool"]])
@@ -502,6 +502,18 @@ def test_pool_does_not_publish_either_artifact_on_staged_key_mismatch(
     with pytest.raises(ValueError, match=message):
         _main(build, monkeypatch, "--dataset", DATASET)
     assert list(pool_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("side", ["pools", "ceilings"])
+def test_frozen_pool_refuses_to_overwrite_either_existing_file(prepared_pool_inputs, monkeypatch, side):
+    build, _, pool_dir = prepared_pool_inputs
+    pool_dir.mkdir(parents=True)
+    paths = {"pools": pool_dir / "pools_nobct_N200.parquet", "ceilings": pool_dir / "ceilings_nobct_N200.json"}
+    paths[side].write_bytes(b"frozen")
+    with pytest.raises(FileExistsError, match="--overwrite"):
+        _main(build, monkeypatch, "--dataset", DATASET)
+    assert paths[side].read_bytes() == b"frozen"
+    assert list(pool_dir.iterdir()) == [paths[side]]
 
 
 @pytest.mark.parametrize("restriction", ["users", "masks"])

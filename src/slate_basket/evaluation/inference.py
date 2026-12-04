@@ -21,8 +21,11 @@ def paired_user_bootstrap_ci(
         return {"mean": 0.0, "se": 0.0, "ci_low": 0.0, "ci_high": 0.0}
 
     rng = np.random.default_rng(seed)
-    idx = rng.integers(0, n, size=(n_resamples, n))
-    boot_means = diff[idx].mean(axis=1)
+    boot_means = np.empty(n_resamples, dtype=np.float64)
+    chunk = 100
+    for start in range(0, n_resamples, chunk):
+        end = min(n_resamples, start + chunk)
+        boot_means[start:end] = diff[rng.integers(0, n, size=(end - start, n))].mean(axis=1)
     alpha = (1.0 - ci_level) / 2.0
     lo, hi = np.quantile(boot_means, [alpha, 1.0 - alpha])
     return {
@@ -74,13 +77,17 @@ def spearman_rank_bootstrap_ci(
 
 
 def holm_bonferroni(p_values: list[float]) -> list[float]:
-    """Holm step-down adjusted p-values within a pre-specified hypothesis family."""
-    m = len(p_values)
-    order = np.argsort(p_values)
-    adj = np.empty(m, dtype=np.float64)
+    """Adjust within the full preregistered family, retaining missing p-values."""
+    values = np.asarray(p_values, dtype=np.float64)
+    if np.any((values < 0) | (values > 1)):
+        raise ValueError("Holm requires p-values in [0, 1] or NaN")
+    finite = np.flatnonzero(~np.isnan(values))
+    m = len(values)
+    order = finite[np.argsort(values[finite])]
+    adj = np.full(m, np.nan)
     running_max = 0.0
     for rank, idx in enumerate(order):
-        val = (m - rank) * p_values[idx]
+        val = (m - rank) * values[idx]
         running_max = max(running_max, val)
         adj[idx] = min(1.0, running_max)
     return adj.tolist()

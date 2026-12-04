@@ -8,6 +8,7 @@
 set -euo pipefail
 
 PROJ="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "$PROJ/scripts/slurm/cluster_defaults.env"
 DATASET=""
 SEED=13
 POOL_TAG=main_N200
@@ -29,7 +30,7 @@ METHODS=()
 MEM="${MEM:-32G}"
 WALLTIME="${WALLTIME:-08:00:00}"
 SKIP_LOCAL_TESTS=0
-EXCLUDE="${EXCLUDE-gpu04,gpu06,gpu10,gpu14,gpu15,gpu19,gpu43,gpu48}"
+EXCLUDE="${EXCLUDE-$SLURM_EXCLUDE_GPU}"
 DRY_RUN=0
 STANDALONE=0
 

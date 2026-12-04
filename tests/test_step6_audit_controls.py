@@ -99,7 +99,12 @@ def test_pool_retriever_seed_is_explicit_and_recorded():
     assert "'retriever_bct_seed': args.retriever_bct_seed" in ast.unparse(tree)
 
 
-def test_gitignore_and_index_guard(monkeypatch):
+@pytest.fixture
+def repo_guard():
+    return runpy.run_path(str(ROOT / "scripts/verify_repo.py"))
+
+
+def test_gitignore_and_index_guard(monkeypatch, repo_guard):
     ignored = subprocess.run(
         ["git", "check-ignore", "--no-index", "data/models/Qwen2.5-1.5B-Instruct",
          "data/models/weights", "data/models/.gitkeep", ".expctl-receipts/nested/.gitkeep"],
@@ -107,13 +112,50 @@ def test_gitignore_and_index_guard(monkeypatch):
     ).stdout.splitlines()
     assert set(ignored) == {"data/models/Qwen2.5-1.5B-Instruct", "data/models/weights",
                             ".expctl-receipts/nested/.gitkeep"}
-    verify = runpy.run_path(str(ROOT / "scripts/verify_repo.py"))["check_git_hygiene"]
+    verify = repo_guard["check_git_hygiene"]
     entries = ("120000 object 0\tdata/models/.gitkeep\0"
                "100644 object 0\tdata/models/some weight\nfile\0"
                "100644 object 0\t.expctl-receipts/.gitkeep\0")
     monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: entries)
     errors = verify()
     assert len(errors) == 3 and all("Forbidden model/runtime" in err for err in errors)
+
+
+def test_git_guard_checks_staged_sizes_and_runtime_paths(monkeypatch, repo_guard):
+    def git(args, **kwargs):
+        if args[-3:] == ["ls-files", "--stage", "-z"]:
+            return ("100644 one 0\tguard.lock\0"
+                    "100644 two 0\toutputs/tables/stage_b/cache/.gitkeep\0"
+                    "100644 three 0\toutputs/reports/report.md\0"
+                    "100644 four 0\tdocs/large.txt\0"
+                    "100644 five 0\tdocs/limit.txt\0")
+        assert args[-2:] == ["cat-file", "--batch-check=%(objectsize)"] and kwargs["input"] == "four\nfive\n"
+        return "5242881\n5242880\n"
+
+    monkeypatch.setattr(subprocess, "check_output", git)
+    errors = repo_guard["check_git_hygiene"]()
+    assert len(errors) == 4
+    assert all(any(name in error for error in errors) for name in (
+        "guard.lock", "stage_b/cache/.gitkeep", "outputs/reports/report.md", "docs/large.txt",
+    ))
+
+
+def test_repo_ratchets_report_new_stub_paths_and_sprawl(tmp_path, monkeypatch, repo_guard):
+    check = repo_guard["check_paths_and_syntax"]
+    monkeypatch.setitem(check.__globals__, "REPO", tmp_path)
+    package = tmp_path / "src/slate_basket"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    (package / "stub.py").write_text('# ignored\n"stub"\n')
+    (package / "paths.py").write_text('paths = ("/guisongxia01/example", "/guisongxia02/example")\npass\npass\npass\n')
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "giant.py").write_text("import runpy as rp\n" + 'rp.run_path("example")\n' * 37 + "\n" * 663)
+    errors = check()
+    assert len(errors) == 5
+    assert all(any(fragment in error for error in errors) for fragment in (
+        "stub.py", "/guisongxia01/", "/guisongxia02/", "701 lines", "37 calls",
+    ))
 
 
 def test_pool_prefix_copy_rates_and_paired_users(audit):
